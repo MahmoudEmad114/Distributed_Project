@@ -1,0 +1,322 @@
+package hashcracker.coordinator;
+
+import hashcracker.common.*;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+/**
+ * The Master Node. Owns the keyspace, hands out chunks dynamically, tracks
+ * heartbeats/leases, re-queues work when a device drops, and broadcasts an
+ * immediate ABORT to every worker the moment any device reports a match.
+ * Also serves the Bonus-A live monitoring dashboard over plain HTTP so any
+ * browser on the LAN can watch the cluster in real time.
+ */
+public class Coordinator {
+
+    private static final long LEASE_TIMEOUT_MS = 6000;      // Requirement 2
+    private static final long DISCONNECT_MARK_MS = 12000;   // dashboard-only staleness mark
+    private static final long DEFAULT_CHUNK_SIZE = 500_000;
+
+    private final Map<String, WorkerHandle> workers = new ConcurrentHashMap<>();
+    private ChunkManager chunkManager;
+    private String targetHex;
+    private String charset;
+    private int length;
+    private long totalKeyspace;
+    private final AtomicBoolean found = new AtomicBoolean(false);
+    private volatile String foundPassword = null;
+    private volatile String foundByWorker = null;
+    private final long startTime = System.currentTimeMillis();
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3) {
+            System.out.println("Usage: java hashcracker.coordinator.Coordinator <targetHashHex> <length> <port> [dashboardPort] [charset] [chunkSize]");
+            System.out.println("Example:");
+            System.out.println("  java -cp bin hashcracker.coordinator.Coordinator \\");
+            System.out.println("    ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2 5 5000 8080");
+            return;
+        }
+        String targetHex = args[0];
+        int length = Integer.parseInt(args[1]);
+        int port = Integer.parseInt(args[2]);
+        int dashboardPort = args.length > 3 ? Integer.parseInt(args[3]) : 8080;
+        String charset = args.length > 4 ? args[4] : "abcdefghijklmnopqrstuvwxyz0123456789";
+        long chunkSize = args.length > 5 ? Long.parseLong(args[5]) : DEFAULT_CHUNK_SIZE;
+
+        new Coordinator().start(targetHex, length, charset, chunkSize, port, dashboardPort);
+    }
+
+    public void start(String targetHexArg, int lengthArg, String charsetArg, long chunkSize,
+                       int port, int dashboardPort) throws Exception {
+        this.targetHex = targetHexArg.toLowerCase();
+        this.charset = charsetArg;
+        this.length = lengthArg;
+        this.totalKeyspace = KeyspaceUtil.keyspaceSize(charset, length);
+        this.chunkManager = new ChunkManager(totalKeyspace, chunkSize);
+
+        System.out.println("=== Distributed Hash Cracker \u2014 Coordinator ===");
+        System.out.println("Target hash : " + targetHex);
+        System.out.println("Charset     : " + charset + " (N=" + charset.length() + ")");
+        System.out.println("Length      : " + length);
+        System.out.println("Keyspace    : " + totalKeyspace + " candidates");
+        System.out.println("Chunk size  : " + chunkSize);
+        System.out.println("Worker port : " + port);
+        System.out.println("Dashboard   : http://localhost:" + dashboardPort + "  (any machine on the LAN can use this host's IP)");
+        System.out.println();
+
+        startLeaseWatchdog();
+        startDashboard(dashboardPort);
+        startTcpServer(port);
+    }
+
+    private void startTcpServer(int port) throws IOException {
+        ServerSocket server = new ServerSocket(port);
+        while (true) {
+            Socket socket = server.accept();
+            socket.setTcpNoDelay(true);
+            Thread t = new Thread(() -> handleWorker(socket));
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void handleWorker(Socket socket) {
+        String workerId = null;
+        try {
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            PrintWriter out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), false);
+
+            String line;
+            while ((line = in.readLine()) != null) {
+                String[] p = Protocol.parse(line);
+                switch (p[0]) {
+
+                    case Protocol.REGISTER: {
+                        workerId = p[1];
+                        String hostname = p[2];
+                        int cores = Integer.parseInt(p[3]);
+                        WorkerHandle wh = new WorkerHandle(workerId, hostname, cores, socket, out);
+                        workers.put(workerId, wh);
+                        System.out.println("[+] Worker registered: " + workerId + " (" + hostname + ", " + cores + " cores)");
+                        if (found.get()) wh.send(Protocol.build(Protocol.ABORT, foundPassword));
+                        break;
+                    }
+
+                    case Protocol.REQUEST_CHUNK: {
+                        WorkerHandle wh = workers.get(workerId);
+                        if (wh == null) break;
+                        if (found.get()) {
+                            wh.send(Protocol.build(Protocol.ABORT, foundPassword));
+                            break;
+                        }
+                        ChunkManager.Chunk c = chunkManager.nextChunk(workerId);
+                        if (c == null) {
+                            if (chunkManager.isExhausted()) {
+                                wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
+                            } else {
+                                wh.send(Protocol.build(Protocol.NO_MORE_WORK));
+                            }
+                        } else {
+                            wh.status = "working";
+                            wh.lastHashCount = 0;
+                            wh.lastSeen = System.currentTimeMillis();
+                            wh.hashesPerSec = 0;
+                            wh.send(Protocol.build(Protocol.CHUNK, String.valueOf(c.start), String.valueOf(c.end),
+                                    targetHex, charset, String.valueOf(length)));
+                        }
+                        break;
+                    }
+
+                    case Protocol.HEARTBEAT: {
+                        long start = Long.parseLong(p[1]);
+                        long end = Long.parseLong(p[2]);
+                        long hashesDone = Long.parseLong(p[3]);
+                        chunkManager.heartbeat(start, end);
+                        WorkerHandle wh = workers.get(workerId);
+                        if (wh != null) {
+                            long now = System.currentTimeMillis();
+                            long elapsedMs = now - wh.lastSeen;
+                            long hashesDiff = hashesDone - wh.lastHashCount;
+
+                            if (elapsedMs > 0 && hashesDiff >= 0) {
+                                wh.hashesPerSec = (long) (hashesDiff * 1000.0 / elapsedMs);
+                            } else {
+                                wh.hashesPerSec = 0;
+                            }
+                            wh.lastHashCount = hashesDone;
+                            wh.lastSeen = now;
+                        }
+                        break;
+                    }
+
+
+                    case Protocol.RESULT: {
+                        long start = Long.parseLong(p[1]);
+                        long end = Long.parseLong(p[2]);
+                        String outcome = p[3];
+
+                        WorkerHandle wh = workers.get(workerId);
+
+                        if ("FOUND".equals(outcome)) {
+                            String password = p[4];
+
+                            // Mark the current chunk as completed.
+                            chunkManager.complete(start, end);
+
+                            synchronized (found) {
+                                if (!found.get()) {
+                                    foundPassword = password;
+                                    foundByWorker = workerId;
+                                    found.set(true);
+
+                                    System.out.println("[!] PASSWORD FOUND by "
+                                            + workerId + ": " + password);
+
+                                    broadcastAbort(password);
+                                }
+                            }
+
+                        } else {
+                            chunkManager.complete(start, end);
+
+                            if (wh != null) {
+                                wh.status = "idle";
+                                wh.lastSeen = System.currentTimeMillis();
+                            }
+                        }
+
+                        break;
+                    }
+
+                    case Protocol.DISCONNECT:
+                        workers.remove(workerId);
+                        socket.close();
+                        return;
+
+                    default:
+                        break;
+                }
+            }
+        } catch (IOException e) {
+            System.out.println("[-] Worker disconnected unexpectedly: " + workerId);
+        } finally {
+            if (workerId != null) {
+                WorkerHandle wh = workers.get(workerId);
+                if (wh != null) {
+                    wh.status = "disconnected";
+                    wh.hashesPerSec = 0;
+                }
+
+            }
+        }
+    }
+
+    private void broadcastAbort(String password) {
+        for (WorkerHandle wh : workers.values()) {
+            try {
+                wh.send(Protocol.build(Protocol.ABORT, password)); // Requirement 3: direct socket push, not polling
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /** Background thread implementing Requirement 2: notices stale leases
+     *  (crashed/disconnected workers) and re-queues their exact ranges. */
+    private void startLeaseWatchdog() {
+        Thread t = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(2000);
+                    int requeued = found.get()
+                            ? 0
+                            : chunkManager.requeueTimedOut(LEASE_TIMEOUT_MS);
+                    if (requeued > 0) {
+                        System.out.println("[!] Lease watchdog re-queued " + requeued + " chunk(s) from timed-out worker(s)");
+                    }
+                    long now = System.currentTimeMillis();
+                    for (WorkerHandle wh : workers.values()) {
+                        if (!"disconnected".equals(wh.status) && now - wh.lastSeen > DISCONNECT_MARK_MS) {
+                            wh.status = "disconnected";
+                            wh.hashesPerSec = 0;
+                            System.out.println("[!] Worker marked disconnected (no heartbeat): " + wh.id);
+                        }
+                    }
+                } catch (InterruptedException ignored) {}
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void startDashboard(int port) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+        server.createContext("/api/status", this::handleStatus);
+        server.createContext("/", this::handleStatic);
+        server.setExecutor(Executors.newCachedThreadPool());
+        server.start();
+    }
+
+    private void handleStatus(HttpExchange exchange) throws IOException {
+        StringBuilder json = new StringBuilder(512);
+        json.append('{');
+        json.append("\"found\":").append(found.get()).append(',');
+        json.append("\"password\":").append(found.get() ? ("\"" + esc(foundPassword) + "\"") : "null").append(',');
+        json.append("\"foundBy\":").append(foundByWorker != null ? ("\"" + esc(foundByWorker) + "\"") : "null").append(',');
+        json.append("\"targetHash\":\"").append(esc(targetHex)).append("\",");
+        json.append("\"charset\":\"").append(esc(charset)).append("\",");
+        json.append("\"length\":").append(length).append(',');
+        json.append("\"percentComplete\":").append(String.format(Locale.US, "%.2f", chunkManager.percentComplete())).append(',');
+        json.append("\"totalKeyspace\":").append(totalKeyspace).append(',');
+        json.append("\"elapsedSec\":").append((System.currentTimeMillis() - startTime) / 1000).append(',');
+
+        long totalHps = 0;
+        json.append("\"workers\":[");
+        boolean first = true;
+        for (WorkerHandle wh : workers.values()) {
+            if (!first) json.append(',');
+            first = false;
+            totalHps += wh.hashesPerSec;
+            json.append('{')
+                .append("\"id\":\"").append(esc(wh.id)).append("\",")
+                .append("\"hostname\":\"").append(esc(wh.hostname)).append("\",")
+                .append("\"cores\":").append(wh.cores).append(',')
+                .append("\"status\":\"").append(esc(wh.status)).append("\",")
+                .append("\"hashesPerSec\":").append(wh.hashesPerSec)
+                .append('}');
+        }
+        json.append("],");
+        json.append("\"totalHashesPerSec\":").append(totalHps);
+        json.append('}');
+
+        byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().add("Content-Type", "application/json");
+        exchange.getResponseHeaders().add("Cache-Control", "no-store");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private void handleStatic(HttpExchange exchange) throws IOException {
+        Path path = Paths.get("dashboard", "index.html");
+        byte[] bytes;
+        if (Files.exists(path)) {
+            bytes = Files.readAllBytes(path);
+        } else {
+            bytes = ("<h1>dashboard/index.html not found.</h1><p>Run the coordinator from the project root " +
+                     "so the relative path \"dashboard/index.html\" resolves.</p>").getBytes(StandardCharsets.UTF_8);
+        }
+        exchange.getResponseHeaders().add("Content-Type", "text/html; charset=utf-8");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
+}
