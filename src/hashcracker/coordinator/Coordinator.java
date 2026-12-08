@@ -32,9 +32,12 @@ public class Coordinator {
     private int length;
     private long totalKeyspace;
     private final AtomicBoolean found = new AtomicBoolean(false);
+    private volatile boolean notFound = false;
     private volatile String foundPassword = null;
     private volatile String foundByWorker = null;
-    private final long startTime = System.currentTimeMillis();
+    private volatile long startTime;
+    private final AtomicLong totalHashesComputed = new AtomicLong(0);
+    private volatile long completionTime;
 
     public static void main(String[] args) throws Exception {
         if (args.length < 3) {
@@ -47,7 +50,7 @@ public class Coordinator {
         String targetHex = args[0];
         int length = Integer.parseInt(args[1]);
         int port = Integer.parseInt(args[2]);
-        int dashboardPort = args.length > 3 ? Integer.parseInt(args[3]) : 8080;
+        int dashboardPort = args.length > 3 ? Integer.parseInt(args[3]) : 8081;
         String charset = args.length > 4 ? args[4] : "abcdefghijklmnopqrstuvwxyz0123456789";
         long chunkSize = args.length > 5 ? Long.parseLong(args[5]) : DEFAULT_CHUNK_SIZE;
 
@@ -61,6 +64,7 @@ public class Coordinator {
         this.length = lengthArg;
         this.totalKeyspace = KeyspaceUtil.keyspaceSize(charset, length);
         this.chunkManager = new ChunkManager(totalKeyspace, chunkSize);
+        this.startTime = System.currentTimeMillis();
 
         System.out.println("=== Distributed Hash Cracker \u2014 Coordinator ===");
         System.out.println("Target hash : " + targetHex);
@@ -105,7 +109,10 @@ public class Coordinator {
                         int cores = Integer.parseInt(p[3]);
                         WorkerHandle wh = new WorkerHandle(workerId, hostname, cores, socket, out);
                         workers.put(workerId, wh);
-                        System.out.println("[+] Worker registered: " + workerId + " (" + hostname + ", " + cores + " cores)");
+                        System.out.println("[+] Worker registered: " + workerId
+                                + " (" + hostname
+                                + ", IP: " + wh.ipAddress
+                                + ", " + cores + " cores)");
                         if (found.get()) wh.send(Protocol.build(Protocol.ABORT, foundPassword));
                         break;
                     }
@@ -113,13 +120,26 @@ public class Coordinator {
                     case Protocol.REQUEST_CHUNK: {
                         WorkerHandle wh = workers.get(workerId);
                         if (wh == null) break;
+                        wh.lastSeen = System.currentTimeMillis();
                         if (found.get()) {
                             wh.send(Protocol.build(Protocol.ABORT, foundPassword));
+                            break;
+                        }
+
+                        if (notFound) {
+                            wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
                             break;
                         }
                         ChunkManager.Chunk c = chunkManager.nextChunk(workerId);
                         if (c == null) {
                             if (chunkManager.isExhausted()) {
+                                synchronized (found) {
+                                    if (!found.get() && !notFound) {
+                                        notFound = true;
+                                        completionTime = System.currentTimeMillis();
+                                        System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
+                                    }
+                                }
                                 wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
                             } else {
                                 wh.send(Protocol.build(Protocol.NO_MORE_WORK));
@@ -146,17 +166,19 @@ public class Coordinator {
                             long elapsedMs = now - wh.lastSeen;
                             long hashesDiff = hashesDone - wh.lastHashCount;
 
+                            if (hashesDiff > 0) {
+                                totalHashesComputed.addAndGet(hashesDiff);
+                            }
+
                             if (elapsedMs > 0 && hashesDiff >= 0) {
                                 wh.hashesPerSec = (long) (hashesDiff * 1000.0 / elapsedMs);
-                            } else {
-                                wh.hashesPerSec = 0;
                             }
+
                             wh.lastHashCount = hashesDone;
                             wh.lastSeen = now;
                         }
                         break;
                     }
-
 
                     case Protocol.RESULT: {
                         long start = Long.parseLong(p[1]);
@@ -165,17 +187,55 @@ public class Coordinator {
 
                         WorkerHandle wh = workers.get(workerId);
 
+                        long hashesComputed;
+
+                        if ("FOUND".equals(outcome)) {
+                            hashesComputed = Long.parseLong(p[5]);
+                        } else {
+                            hashesComputed = Long.parseLong(p[4]);
+                        }
+
+                        // Add only hashes not already counted through heartbeats.
+                        if (wh != null) {
+                            long remainingHashes = hashesComputed - wh.lastHashCount;
+
+                            if (remainingHashes > 0) {
+                                totalHashesComputed.addAndGet(remainingHashes);
+                            }
+
+                            wh.lastHashCount = hashesComputed;
+                        } else {
+                            totalHashesComputed.addAndGet(hashesComputed);
+                        }
+
+                        synchronized (found) {
+                            chunkManager.complete(start, end);
+
+                            if ("NOT_FOUND".equals(outcome)
+                                    && !found.get()
+                                    && !notFound
+                                    && chunkManager.isExhausted()) {
+
+                                notFound = true;
+                                completionTime = System.currentTimeMillis();
+
+                                System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
+                            }
+                        }
+
                         if ("FOUND".equals(outcome)) {
                             String password = p[4];
-
-                            // Mark the current chunk as completed.
-                            chunkManager.complete(start, end);
 
                             synchronized (found) {
                                 if (!found.get()) {
                                     foundPassword = password;
                                     foundByWorker = workerId;
+                                    completionTime = System.currentTimeMillis();
                                     found.set(true);
+
+                                    if (wh != null) {
+                                        wh.status = "found";
+                                    }
 
                                     System.out.println("[!] PASSWORD FOUND by "
                                             + workerId + ": " + password);
@@ -185,8 +245,6 @@ public class Coordinator {
                             }
 
                         } else {
-                            chunkManager.complete(start, end);
-
                             if (wh != null) {
                                 wh.status = "idle";
                                 wh.lastSeen = System.currentTimeMillis();
@@ -196,10 +254,24 @@ public class Coordinator {
                         break;
                     }
 
-                    case Protocol.DISCONNECT:
-                        workers.remove(workerId);
+                    case Protocol.DISCONNECT: {
+                        WorkerHandle wh = workers.get(workerId);
+
+                        if (wh != null) {
+                            wh.lastSeen = System.currentTimeMillis();
+
+                            if ("found".equals(wh.status)) {
+                                // Keep found status.
+                            } else if (found.get()) {
+                                wh.status = "aborted";
+                            } else {
+                                wh.status = "completed";
+                            }
+                        }
+
                         socket.close();
                         return;
+                    }
 
                     default:
                         break;
@@ -210,11 +282,15 @@ public class Coordinator {
         } finally {
             if (workerId != null) {
                 WorkerHandle wh = workers.get(workerId);
-                if (wh != null) {
-                    wh.status = "disconnected";
-                    wh.hashesPerSec = 0;
-                }
 
+                if (wh != null
+                        && !"found".equals(wh.status)
+                        && !"completed".equals(wh.status)
+                        && !"aborted".equals(wh.status)
+                        && !"disconnected".equals(wh.status)) {
+
+                    wh.status = "disconnected";
+                }
             }
         }
     }
@@ -242,10 +318,13 @@ public class Coordinator {
                     }
                     long now = System.currentTimeMillis();
                     for (WorkerHandle wh : workers.values()) {
-                        if (!"disconnected".equals(wh.status) && now - wh.lastSeen > DISCONNECT_MARK_MS) {
+                        if (("working".equals(wh.status) || "idle".equals(wh.status))
+                                && now - wh.lastSeen > DISCONNECT_MARK_MS) {
+
                             wh.status = "disconnected";
-                            wh.hashesPerSec = 0;
-                            System.out.println("[!] Worker marked disconnected (no heartbeat): " + wh.id);
+
+                            System.out.println("[!] Worker marked disconnected (no heartbeat): "
+                                    + wh.id);
                         }
                     }
                 } catch (InterruptedException ignored) {}
@@ -267,14 +346,32 @@ public class Coordinator {
         StringBuilder json = new StringBuilder(512);
         json.append('{');
         json.append("\"found\":").append(found.get()).append(',');
+        json.append("\"notFound\":").append(notFound).append(',');
         json.append("\"password\":").append(found.get() ? ("\"" + esc(foundPassword) + "\"") : "null").append(',');
         json.append("\"foundBy\":").append(foundByWorker != null ? ("\"" + esc(foundByWorker) + "\"") : "null").append(',');
         json.append("\"targetHash\":\"").append(esc(targetHex)).append("\",");
         json.append("\"charset\":\"").append(esc(charset)).append("\",");
         json.append("\"length\":").append(length).append(',');
-        json.append("\"percentComplete\":").append(String.format(Locale.US, "%.2f", chunkManager.percentComplete())).append(',');
+        long hashesDone = totalHashesComputed.get();
+
+        double percent = totalKeyspace > 0
+                ? Math.min(100.0, hashesDone * 100.0 / totalKeyspace)
+                : 0.0;
+
+        long endTime = (found.get() || notFound)
+                ? completionTime
+                : System.currentTimeMillis();
+
+        long elapsedSec = Math.max(1, (endTime - startTime) / 1000);
+
+        long averageHps = hashesDone / elapsedSec;
+
+        json.append("\"percentComplete\":").append(String.format(Locale.US, "%.6f", percent)).append(',');
+
+        json.append("\"totalHashesComputed\":").append(hashesDone).append(',');
         json.append("\"totalKeyspace\":").append(totalKeyspace).append(',');
-        json.append("\"elapsedSec\":").append((System.currentTimeMillis() - startTime) / 1000).append(',');
+        json.append("\"elapsedSec\":").append(elapsedSec).append(',');
+        json.append("\"averageHashesPerSec\":").append(averageHps).append(',');
 
         long totalHps = 0;
         json.append("\"workers\":[");
@@ -282,17 +379,21 @@ public class Coordinator {
         for (WorkerHandle wh : workers.values()) {
             if (!first) json.append(',');
             first = false;
-            totalHps += wh.hashesPerSec;
+            if ("working".equals(wh.status)) {
+                totalHps += wh.hashesPerSec;
+            }
             json.append('{')
-                .append("\"id\":\"").append(esc(wh.id)).append("\",")
-                .append("\"hostname\":\"").append(esc(wh.hostname)).append("\",")
-                .append("\"cores\":").append(wh.cores).append(',')
-                .append("\"status\":\"").append(esc(wh.status)).append("\",")
-                .append("\"hashesPerSec\":").append(wh.hashesPerSec)
-                .append('}');
+                    .append("\"id\":\"").append(esc(wh.id)).append("\",")
+                    .append("\"hostname\":\"").append(esc(wh.hostname)).append("\",")
+                    .append("\"ipAddress\":\"").append(esc(wh.ipAddress)).append("\",")
+                    .append("\"cores\":").append(wh.cores).append(',')
+                    .append("\"status\":\"").append(esc(wh.status)).append("\",")
+                    .append("\"hashesPerSec\":").append(wh.hashesPerSec)
+                    .append('}');
         }
         json.append("],");
-        json.append("\"totalHashesPerSec\":").append(totalHps);
+        json.append("\"totalHashesPerSec\":")
+                .append((found.get() || notFound) ? averageHps : totalHps);
         json.append('}');
 
         byte[] bytes = json.toString().getBytes(StandardCharsets.UTF_8);

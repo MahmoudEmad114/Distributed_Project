@@ -74,7 +74,17 @@ public class Worker {
         reader.setDaemon(true);
         reader.start();
 
-        mainLoop();
+        try {
+            mainLoop();
+        } finally {
+            // Notify coordinator before closing the connection.
+            send(Protocol.build(Protocol.DISCONNECT));
+
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private void mainLoop() throws Exception {
@@ -147,10 +157,23 @@ public class Worker {
         HashCracker.ChunkResult result = future.get();
         if (result.found) {
             System.out.println("[!!!] PASSWORD FOUND: " + result.password);
-            send(Protocol.build(Protocol.RESULT, String.valueOf(start), String.valueOf(end), "FOUND", result.password));
+            send(Protocol.build(
+                    Protocol.RESULT,
+                    String.valueOf(start),
+                    String.valueOf(end),
+                    "FOUND",
+                    result.password,
+                    String.valueOf(result.hashesComputed)
+            ));
             globalAbort.set(true);
         } else if (!globalAbort.get()) {
-            send(Protocol.build(Protocol.RESULT, String.valueOf(start), String.valueOf(end), "NOT_FOUND"));
+            send(Protocol.build(
+                    Protocol.RESULT,
+                    String.valueOf(start),
+                    String.valueOf(end),
+                    "NOT_FOUND",
+                    String.valueOf(result.hashesComputed)
+            ));
         }
         // If globalAbort flipped mid-chunk because of someone else's ABORT, we
         // deliberately send no RESULT: the search is already over cluster-wide,

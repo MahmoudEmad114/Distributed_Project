@@ -70,7 +70,20 @@
   .badge.working { background: var(--accent-dim); color: var(--working); }
   .badge.idle { background: rgba(139,152,165,0.15); color: var(--idle); }
   .badge.disconnected { background: rgba(248,81,73,0.15); color: var(--disconnected); }
+  .badge.found {
+    background: rgba(63,185,80,0.2);
+    color: #3fb950;
+  }
 
+  .badge.aborted {
+    background: rgba(248,81,73,0.15);
+    color: #f85149;
+  }
+
+  .badge.completed {
+    background: rgba(88,166,255,0.15);
+    color: #58a6ff;
+  }
   .found-banner {
     display: none;
     background: var(--found-bg);
@@ -95,6 +108,12 @@
     🎉 <b>Password found!</b> <span id="foundText"></span>
   </div>
 
+  <div class="found-banner" id="notFoundBanner"
+       style="display:none; background:rgba(248,81,73,0.12); border-color:#f85149; color:#f85149;">
+      ❌ <b>Password Not Found!</b>
+      <span>All possible passwords have been checked.</span>
+  </div>
+
   <div class="grid">
     <div class="card">
       <div class="label">Keyspace Searched</div>
@@ -116,15 +135,26 @@
 
   <div class="progress-wrap">
     <div style="display:flex; justify-content:space-between; font-size:13px; color:var(--muted);">
-      <span>Target: <code id="targetHash">—</code></span>
-      <span id="keyspaceInfo">—</span>
+        <span>Target: <code id="targetHash">—</code></span>
+        <span>
+            <span id="keyspaceInfo">—</span>
+            |
+            Hashes Checked: <code id="hashesInfo">0</code>
+        </span>
     </div>
     <div class="progress-bar-bg"><div class="progress-bar-fill" id="progressFill" style="width:0%"></div></div>
   </div>
 
   <table>
     <thead>
-      <tr><th>Device</th><th>Hostname</th><th>Cores</th><th>Status</th><th>Hashes / sec</th></tr>
+    <tr>
+        <th>Device</th>
+        <th>Hostname</th>
+        <th>IP Address</th>
+        <th>Cores</th>
+        <th>Status</th>
+        <th>Hashes / sec</th>
+    </tr>
     </thead>
     <tbody id="workerRows"></tbody>
   </table>
@@ -152,39 +182,56 @@ async function poll() {
       `${d.length}-character passwords over "${d.charset}" (N=${d.charset.length}) — polling every second`;
     document.getElementById('targetHash').textContent = d.targetHash;
     document.getElementById('keyspaceInfo').textContent = `${d.totalKeyspace.toLocaleString()} total candidates`;
-    document.getElementById('pctValue').textContent = d.percentComplete.toFixed(1) + '%';
+    document.getElementById('hashesInfo').textContent = fmt(d.totalHashesComputed);
+    document.getElementById('pctValue').textContent = d.percentComplete.toFixed(4) + '%';
     document.getElementById('progressFill').style.width = Math.min(100, d.percentComplete) + '%';
     document.getElementById('hpsValue').textContent = fmt(d.totalHashesPerSec) + ' h/s';
     const connectedWorkers = d.workers.filter(
-        w => w.status !== 'disconnected'
+        w => w.status === 'working' || w.status === 'idle'
     );
     document.getElementById('deviceCount').textContent = connectedWorkers.length;
     document.getElementById('elapsedValue').textContent = fmtTime(d.elapsedSec);
 
     const banner = document.getElementById('foundBanner');
+    const notFoundBanner = document.getElementById('notFoundBanner');
+    const liveDot = document.getElementById('liveDot');
+
     if (d.found) {
-      banner.style.display = 'block';
-      document.getElementById('foundText').textContent =
-        `"${d.password}" — recovered by device ${d.foundBy}`;
-      const liveDot = document.getElementById('liveDot');
-      liveDot.style.background = '#f8c74b';
-      liveDot.style.boxShadow = '0 0 8px #f8c74b';
-      liveDot.style.animation = 'none';
-      document.getElementById('subtitle').textContent =
-        'Search completed — password successfully recovered.';
+        banner.style.display = 'block';
+        notFoundBanner.style.display = 'none';
+
+        document.getElementById('foundText').textContent =
+            `"${d.password}" — recovered by device ${d.foundBy}`;
+
+        liveDot.style.background = '#f8c74b';
+        liveDot.style.boxShadow = '0 0 8px #f8c74b';
+        liveDot.style.animation = 'none';
+
+        document.getElementById('subtitle').textContent =
+            'Search completed — password successfully recovered.';
+    } else if (d.notFound) {
+        banner.style.display = 'none';
+        notFoundBanner.style.display = 'block';
+
+        liveDot.style.background = '#f85149';
+        liveDot.style.boxShadow = '0 0 8px #f85149';
+        liveDot.style.animation = 'none';
+
+        document.getElementById('subtitle').textContent =
+            'Search completed — password was not found.';
     }
 
     const rows = d.workers.map(w => `
       <tr>
         <td>${w.id}</td>
         <td>${w.hostname}</td>
+        <td><code>${w.ipAddress}</code></td>
         <td>${w.cores}</td>
         <td><span class="badge ${w.status}">${w.status}</span></td>
         <td>${fmt(w.hashesPerSec)}</td>
       </tr>`).join('');
     document.getElementById('workerRows').innerHTML = rows;
-    document.getElementById('emptyState').style.display =
-    connectedWorkers.length ? 'none' : 'block';
+    document.getElementById('emptyState').style.display = d.workers.length ? 'none' : 'block';
   } catch (e) {
     document.getElementById('subtitle').textContent = 'Could not reach the coordinator\'s /api/status endpoint.';
   }
