@@ -39,23 +39,155 @@ public class Coordinator {
     private final AtomicLong totalHashesComputed = new AtomicLong(0);
     private volatile long completionTime;
 
-    public static void main(String[] args) throws Exception {
-        if (args.length < 3) {
-            System.out.println("Usage: java hashcracker.coordinator.Coordinator <targetHashHex> <length> <port> [dashboardPort] [charset] [chunkSize]");
-            System.out.println("Example:");
-            System.out.println("  java -cp bin hashcracker.coordinator.Coordinator \\");
-            System.out.println("    ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2 5 5000 8080");
+
+    private static void validateArgs(
+            String targetHash,
+            int length,
+            int port,
+            int dashboardPort,
+            String charset,
+            long chunkSize
+    ) {
+
+        if (targetHash == null || !targetHash.matches("(?i)[0-9a-f]{64}")) {
+            throw new IllegalArgumentException(
+                    "Target hash must be a valid SHA-256 hash (64 hexadecimal characters)."
+            );
+        }
+
+        if (length <= 0) {
+            throw new IllegalArgumentException(
+                    "Password length must be greater than zero."
+            );
+        }
+
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException(
+                    "Worker port must be between 1 and 65535."
+            );
+        }
+
+        if (dashboardPort < 1 || dashboardPort > 65535) {
+            throw new IllegalArgumentException(
+                    "Dashboard port must be between 1 and 65535."
+            );
+        }
+
+        if (port == dashboardPort) {
+            throw new IllegalArgumentException(
+                    "Worker port and Dashboard port must be different."
+            );
+        }
+
+        if (charset == null || charset.isEmpty()) {
+            throw new IllegalArgumentException(
+                    "Charset cannot be empty."
+            );
+        }
+
+        if (charset.chars().distinct().count() != charset.length()) {
+            throw new IllegalArgumentException(
+                    "Charset cannot contain duplicate characters."
+            );
+        }
+
+        if (chunkSize <= 0) {
+            throw new IllegalArgumentException(
+                    "Chunk size must be greater than zero."
+            );
+        }
+
+        try {
+            long keyspace = KeyspaceUtil.keyspaceSize(charset, length);
+
+            if (keyspace <= 0) {
+                throw new IllegalArgumentException(
+                        "Keyspace size must be greater than zero."
+                );
+            }
+
+        } catch (ArithmeticException e) {
+            throw new IllegalArgumentException(
+                    "Keyspace is too large. Reduce password length or charset size."
+            );
+        }
+    }
+
+
+
+    public static void main(String[] args) {
+
+        if (args.length < 3 || args.length > 6) {
+            System.out.println("Invalid number of arguments!");
+            printUsage();
             return;
         }
-        String targetHex = args[0];
-        int length = Integer.parseInt(args[1]);
-        int port = Integer.parseInt(args[2]);
-        int dashboardPort = args.length > 3 ? Integer.parseInt(args[3]) : 8081;
-        String charset = args.length > 4 ? args[4] : "abcdefghijklmnopqrstuvwxyz0123456789";
-        long chunkSize = args.length > 5 ? Long.parseLong(args[5]) : DEFAULT_CHUNK_SIZE;
 
-        new Coordinator().start(targetHex, length, charset, chunkSize, port, dashboardPort);
+        try {
+            String targetHash = args[0];
+            int length = Integer.parseInt(args[1]);
+            int port = Integer.parseInt(args[2]);
+
+            int dashboardPort = args.length > 3
+                    ? Integer.parseInt(args[3])
+                    : 8081;
+
+            String charset = args.length > 4
+                    ? args[4]
+                    : "abcdefghijklmnopqrstuvwxyz0123456789";
+
+            long chunkSize = args.length > 5
+                    ? Long.parseLong(args[5])
+                    : DEFAULT_CHUNK_SIZE;
+
+            validateArgs(
+                    targetHash,
+                    length,
+                    port,
+                    dashboardPort,
+                    charset,
+                    chunkSize
+            );
+
+            new Coordinator().start(
+                    targetHash,
+                    length,
+                    charset,
+                    chunkSize,
+                    port,
+                    dashboardPort
+            );
+
+        } catch (NumberFormatException e) {
+            System.err.println("[ERROR] Invalid numeric argument.");
+            printUsage();
+
+        } catch (IllegalArgumentException e) {
+            System.err.println("[ERROR] " + e.getMessage());
+
+        } catch (IOException e) {
+            System.err.println("[ERROR] Failed to start Coordinator: " + e.getMessage());
+        } catch (Exception e) {
+            System.err.println("[ERROR] " + e.getMessage());
+        }
     }
+
+    private static void printUsage() {
+        System.out.println();
+        System.out.println("Usage:");
+        System.out.println(
+                "java hashcracker.coordinator.Coordinator " +
+                        "<targetHashHex> <length> <port> [dashboardPort] [charset] [chunkSize]"
+        );
+        System.out.println();
+        System.out.println("Example:");
+        System.out.println(
+                "java -cp bin hashcracker.coordinator.Coordinator " +
+                        "ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2 " +
+                        "5 5000 8081"
+        );
+    }
+
 
     public void start(String targetHexArg, int lengthArg, String charsetArg, long chunkSize,
                        int port, int dashboardPort) throws Exception {
