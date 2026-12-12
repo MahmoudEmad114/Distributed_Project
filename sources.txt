@@ -1,7 +1,7 @@
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\common\HashCracker.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\common\KeyspaceUtil.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\common\Protocol.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\coordinator\ChunkManager.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\coordinator\Coordinator.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\coordinator\WorkerHandle.java
-C:\Users\mahmoud\Downloads\distributed-hash-cracker\distributed-hash-cracker\src\hashcracker\worker\Worker.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\common\HashCracker.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\common\KeyspaceUtil.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\common\Protocol.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\coordinator\ChunkManager.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\coordinator\Coordinator.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\coordinator\WorkerHandle.java
+E:\7mhab\coding\Distributed_Project\src\hashcracker\worker\Worker.java
