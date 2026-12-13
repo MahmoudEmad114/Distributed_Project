@@ -1,6 +1,9 @@
 package hashcracker.coordinator;
 
 import hashcracker.common.*;
+import hashcracker.coordinator.transport.TcpWorkerTransport;
+import hashcracker.coordinator.transport.WebSocketServer;
+import hashcracker.coordinator.transport.WorkerTransport;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -24,6 +27,7 @@ public class Coordinator {
     private static final long LEASE_TIMEOUT_MS = 6000;      // Requirement 2
     private static final long DISCONNECT_MARK_MS = 12000;   // dashboard-only staleness mark
     private static final long DEFAULT_CHUNK_SIZE = 500_000;
+    private static final int DEFAULT_WS_PORT = 5001;        // mobile worker endpoint
 
     private final Map<String, WorkerHandle> workers = new ConcurrentHashMap<>();
     private ChunkManager chunkManager;
@@ -46,7 +50,8 @@ public class Coordinator {
             int port,
             int dashboardPort,
             String charset,
-            long chunkSize
+            long chunkSize,
+            int wsPort
     ) {
 
         if (targetHash == null || !targetHash.matches("(?i)[0-9a-f]{64}")) {
@@ -76,6 +81,18 @@ public class Coordinator {
         if (port == dashboardPort) {
             throw new IllegalArgumentException(
                     "Worker port and Dashboard port must be different."
+            );
+        }
+
+        if (wsPort < 1 || wsPort > 65535) {
+            throw new IllegalArgumentException(
+                    "Mobile WebSocket port must be between 1 and 65535."
+            );
+        }
+
+        if (wsPort == port || wsPort == dashboardPort) {
+            throw new IllegalArgumentException(
+                    "Mobile WebSocket port must be different from the Worker and Dashboard ports."
             );
         }
 
@@ -117,7 +134,7 @@ public class Coordinator {
 
     public static void main(String[] args) {
 
-        if (args.length < 3 || args.length > 6) {
+        if (args.length < 3 || args.length > 7) {
             System.out.println("Invalid number of arguments!");
             printUsage();
             return;
@@ -140,13 +157,18 @@ public class Coordinator {
                     ? Long.parseLong(args[5])
                     : DEFAULT_CHUNK_SIZE;
 
+            int wsPort = args.length > 6
+                    ? Integer.parseInt(args[6])
+                    : DEFAULT_WS_PORT;
+
             validateArgs(
                     targetHash,
                     length,
                     port,
                     dashboardPort,
                     charset,
-                    chunkSize
+                    chunkSize,
+                    wsPort
             );
 
             new Coordinator().start(
@@ -155,7 +177,8 @@ public class Coordinator {
                     charset,
                     chunkSize,
                     port,
-                    dashboardPort
+                    dashboardPort,
+                    wsPort
             );
 
         } catch (NumberFormatException e) {
@@ -177,7 +200,7 @@ public class Coordinator {
         System.out.println("Usage:");
         System.out.println(
                 "java hashcracker.coordinator.Coordinator " +
-                        "<targetHashHex> <length> <port> [dashboardPort] [charset] [chunkSize]"
+                        "<targetHashHex> <length> <port> [dashboardPort] [charset] [chunkSize] [webSocketPort]"
         );
         System.out.println();
         System.out.println("Example:");
@@ -190,7 +213,7 @@ public class Coordinator {
 
 
     public void start(String targetHexArg, int lengthArg, String charsetArg, long chunkSize,
-                       int port, int dashboardPort) throws Exception {
+                       int port, int dashboardPort, int wsPort) throws Exception {
         this.targetHex = targetHexArg.toLowerCase();
         this.charset = charsetArg;
         this.length = lengthArg;
@@ -204,218 +227,81 @@ public class Coordinator {
         System.out.println("Length      : " + length);
         System.out.println("Keyspace    : " + totalKeyspace + " candidates");
         System.out.println("Chunk size  : " + chunkSize);
-        System.out.println("Worker port : " + port);
+        System.out.println("Worker port : " + port + "  (Java TCP workers)");
+        System.out.println("Mobile WS   : ws://<coordinator-ip>:" + wsPort + "  (Flutter mobile workers)");
         System.out.println("Dashboard   : http://localhost:" + dashboardPort + "  (any machine on the LAN can use this host's IP)");
         System.out.println();
 
         startLeaseWatchdog();
         startDashboard(dashboardPort);
+        startWebSocketServer(wsPort);
         startTcpServer(port);
+    }
+
+    private void startWebSocketServer(int wsPort) {
+        try {
+            new WebSocketServer(wsPort, this::handleWorker).start();
+        } catch (IOException e) {
+            // Keep the original TCP/dashboard service alive even if the mobile
+            // port is unavailable; the operator can choose another port.
+            System.err.println("[!] Could not start the mobile WebSocket endpoint on port "
+                    + wsPort + ": " + e.getMessage());
+        }
     }
 
     private void startTcpServer(int port) throws IOException {
         ServerSocket server = new ServerSocket(port);
         while (true) {
             Socket socket = server.accept();
-            socket.setTcpNoDelay(true);
-            Thread t = new Thread(() -> handleWorker(socket));
-            t.setDaemon(true);
-            t.start();
+            try {
+                WorkerTransport transport = new TcpWorkerTransport(socket);
+                Thread t = new Thread(() -> handleWorker(transport));
+                t.setDaemon(true);
+                t.start();
+            } catch (IOException e) {
+                System.out.println("[-] Could not prepare accepted TCP worker: " + e.getMessage());
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
         }
     }
 
-    private void handleWorker(Socket socket) {
-        String workerId = null;
+    /**
+     * The single connection loop used by both transports. It owns registration,
+     * chunk requests, heartbeat accounting, result acceptance, disconnect and
+     * all fault-tolerance side effects, so TCP and WebSocket workers cannot
+     * drift apart.
+     */
+    private static final class WorkerContext {
+        String workerId;
+    }
+
+    private void handleWorker(WorkerTransport transport) {
+        WorkerContext context = new WorkerContext();
         try {
-            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-            PrintWriter out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), false);
-
             String line;
-            while ((line = in.readLine()) != null) {
-                String[] p = Protocol.parse(line);
-                switch (p[0]) {
-
-                    case Protocol.REGISTER: {
-                        workerId = p[1];
-                        String hostname = p[2];
-                        int cores = Integer.parseInt(p[3]);
-                        WorkerHandle wh = new WorkerHandle(workerId, hostname, cores, socket, out);
-                        workers.put(workerId, wh);
-                        System.out.println("[+] Worker registered: " + workerId
-                                + " (" + hostname
-                                + ", IP: " + wh.ipAddress
-                                + ", " + cores + " cores)");
-                        if (found.get()) wh.send(Protocol.build(Protocol.ABORT, foundPassword));
-                        break;
+            while ((line = transport.readMessage()) != null) {
+                try {
+                    if (handleWorkerMessage(transport, context, line)) {
+                        return; // DISCONNECT
                     }
-
-                    case Protocol.REQUEST_CHUNK: {
-                        WorkerHandle wh = workers.get(workerId);
-                        if (wh == null) break;
-                        wh.lastSeen = System.currentTimeMillis();
-                        if (found.get()) {
-                            wh.send(Protocol.build(Protocol.ABORT, foundPassword));
-                            break;
-                        }
-
-                        if (notFound) {
-                            wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
-                            break;
-                        }
-                        ChunkManager.Chunk c = chunkManager.nextChunk(workerId);
-                        if (c == null) {
-                            if (chunkManager.isExhausted()) {
-                                synchronized (found) {
-                                    if (!found.get() && !notFound) {
-                                        notFound = true;
-                                        completionTime = System.currentTimeMillis();
-                                        System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
-                                    }
-                                }
-                                wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
-                            } else {
-                                wh.send(Protocol.build(Protocol.NO_MORE_WORK));
-                            }
-                        } else {
-                            wh.status = "working";
-                            wh.lastHashCount = 0;
-                            wh.lastSeen = System.currentTimeMillis();
-                            wh.hashesPerSec = 0;
-                            wh.send(Protocol.build(Protocol.CHUNK, String.valueOf(c.start), String.valueOf(c.end),
-                                    targetHex, charset, String.valueOf(length)));
-                        }
-                        break;
-                    }
-
-                    case Protocol.HEARTBEAT: {
-                        long start = Long.parseLong(p[1]);
-                        long end = Long.parseLong(p[2]);
-                        long hashesDone = Long.parseLong(p[3]);
-                        chunkManager.heartbeat(start, end);
-                        WorkerHandle wh = workers.get(workerId);
-                        if (wh != null) {
-                            long now = System.currentTimeMillis();
-                            long elapsedMs = now - wh.lastSeen;
-                            long hashesDiff = hashesDone - wh.lastHashCount;
-
-                            if (hashesDiff > 0) {
-                                totalHashesComputed.addAndGet(hashesDiff);
-                            }
-
-                            if (elapsedMs > 0 && hashesDiff >= 0) {
-                                wh.hashesPerSec = (long) (hashesDiff * 1000.0 / elapsedMs);
-                            }
-
-                            wh.lastHashCount = hashesDone;
-                            wh.lastSeen = now;
-                        }
-                        break;
-                    }
-
-                    case Protocol.RESULT: {
-                        long start = Long.parseLong(p[1]);
-                        long end = Long.parseLong(p[2]);
-                        String outcome = p[3];
-
-                        WorkerHandle wh = workers.get(workerId);
-
-                        long hashesComputed;
-
-                        if ("FOUND".equals(outcome)) {
-                            hashesComputed = Long.parseLong(p[5]);
-                        } else {
-                            hashesComputed = Long.parseLong(p[4]);
-                        }
-
-                        // Add only hashes not already counted through heartbeats.
-                        if (wh != null) {
-                            long remainingHashes = hashesComputed - wh.lastHashCount;
-
-                            if (remainingHashes > 0) {
-                                totalHashesComputed.addAndGet(remainingHashes);
-                            }
-
-                            wh.lastHashCount = hashesComputed;
-                        } else {
-                            totalHashesComputed.addAndGet(hashesComputed);
-                        }
-
-                        synchronized (found) {
-                            chunkManager.complete(start, end);
-
-                            if ("NOT_FOUND".equals(outcome)
-                                    && !found.get()
-                                    && !notFound
-                                    && chunkManager.isExhausted()) {
-
-                                notFound = true;
-                                completionTime = System.currentTimeMillis();
-
-                                System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
-                            }
-                        }
-
-                        if ("FOUND".equals(outcome)) {
-                            String password = p[4];
-
-                            synchronized (found) {
-                                if (!found.get()) {
-                                    foundPassword = password;
-                                    foundByWorker = workerId;
-                                    completionTime = System.currentTimeMillis();
-                                    found.set(true);
-
-                                    if (wh != null) {
-                                        wh.status = "found";
-                                    }
-
-                                    System.out.println("[!] PASSWORD FOUND by "
-                                            + workerId + ": " + password);
-
-                                    broadcastAbort(password);
-                                }
-                            }
-
-                        } else {
-                            if (wh != null) {
-                                wh.status = "idle";
-                                wh.lastSeen = System.currentTimeMillis();
-                            }
-                        }
-
-                        break;
-                    }
-
-                    case Protocol.DISCONNECT: {
-                        WorkerHandle wh = workers.get(workerId);
-
-                        if (wh != null) {
-                            wh.lastSeen = System.currentTimeMillis();
-
-                            if ("found".equals(wh.status)) {
-                                // Keep found status.
-                            } else if (found.get()) {
-                                wh.status = "aborted";
-                            } else {
-                                wh.status = "completed";
-                            }
-                        }
-
-                        socket.close();
-                        return;
-                    }
-
-                    default:
-                        break;
+                } catch (RuntimeException e) {
+                    System.out.println("[!] Ignored malformed message from "
+                            + (context.workerId == null ? transport.remoteAddress() : context.workerId)
+                            + ": " + e.getMessage());
                 }
             }
         } catch (IOException e) {
-            System.out.println("[-] Worker disconnected unexpectedly: " + workerId);
+            System.out.println("[-] Worker disconnected unexpectedly: "
+                    + (context.workerId == null ? transport.remoteAddress() : context.workerId));
         } finally {
-            if (workerId != null) {
-                WorkerHandle wh = workers.get(workerId);
+            if (context.workerId != null) {
+                WorkerHandle wh = workers.get(context.workerId);
 
                 if (wh != null
+                        && wh.transport == transport
                         && !"found".equals(wh.status)
                         && !"completed".equals(wh.status)
                         && !"aborted".equals(wh.status)
@@ -424,6 +310,233 @@ public class Coordinator {
                     wh.status = "disconnected";
                 }
             }
+            if (transport.isOpen()) {
+                transport.close();
+            }
+        }
+    }
+
+    /**
+     * Handles one protocol line.
+     *
+     * @return true when the connection should close (DISCONNECT)
+     */
+    private boolean handleWorkerMessage(WorkerTransport transport, WorkerContext context, String line) {
+        String workerId = context.workerId;
+        String[] p = Protocol.parse(line);
+        switch (p[0]) {
+
+            case Protocol.REGISTER: {
+                requireFields(p, 4, "REGISTER");
+                String id = p[1];
+                String hostname = p[2];
+                int cores = Integer.parseInt(p[3]);
+
+                WorkerHandle previous = workers.get(id);
+                if (previous != null && previous.transport != transport) {
+                    workers.remove(id, previous);
+                    previous.transport.close();
+                }
+
+                WorkerHandle wh = new WorkerHandle(id, hostname, cores,
+                        transport.remoteAddress(), transport);
+                workers.put(id, wh);
+                context.workerId = id;
+                System.out.println("[+] Worker registered: " + id
+                        + " (" + hostname
+                        + ", IP: " + wh.ipAddress
+                        + ", " + cores + " cores, "
+                        + (transport instanceof TcpWorkerTransport ? "TCP" : "WebSocket") + ")");
+                if (found.get()) wh.send(Protocol.build(Protocol.ABORT, foundPassword));
+                return false;
+            }
+
+            case Protocol.REQUEST_CHUNK: {
+                WorkerHandle wh = workers.get(workerId);
+                if (wh == null) {
+                    System.out.println("[!] Ignored REQUEST_CHUNK from unregistered worker: "
+                            + (workerId == null ? transport.remoteAddress() : workerId));
+                    return false;
+                }
+                wh.lastSeen = System.currentTimeMillis();
+                if (found.get()) {
+                    wh.send(Protocol.build(Protocol.ABORT, foundPassword));
+                    return false;
+                }
+
+                if (notFound) {
+                    wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
+                    return false;
+                }
+                ChunkManager.Chunk c = chunkManager.nextChunk(workerId);
+                if (c == null) {
+                    if (chunkManager.isExhausted()) {
+                        synchronized (found) {
+                            if (!found.get() && !notFound) {
+                                notFound = true;
+                                completionTime = System.currentTimeMillis();
+                                System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
+                            }
+                        }
+                        wh.send(Protocol.build(Protocol.SEARCH_COMPLETE, "NOT_FOUND"));
+                    } else {
+                        wh.send(Protocol.build(Protocol.NO_MORE_WORK));
+                    }
+                } else {
+                    wh.status = "working";
+                    wh.lastHashCount = 0;
+                    wh.lastSeen = System.currentTimeMillis();
+                    wh.hashesPerSec = 0;
+                    wh.send(Protocol.build(Protocol.CHUNK, String.valueOf(c.start), String.valueOf(c.end),
+                            targetHex, charset, String.valueOf(length)));
+                }
+                return false;
+            }
+
+            case Protocol.HEARTBEAT: {
+                requireFields(p, 4, "HEARTBEAT");
+                long start = Long.parseLong(p[1]);
+                long end = Long.parseLong(p[2]);
+                long hashesDone = Long.parseLong(p[3]);
+
+                WorkerHandle wh = workers.get(workerId);
+                if (wh == null) {
+                    System.out.println("[!] Ignored HEARTBEAT from unregistered worker: "
+                            + (workerId == null ? transport.remoteAddress() : workerId));
+                    return false;
+                }
+
+                if (!chunkManager.heartbeat(start, end, workerId)) {
+                    System.out.println("[!] Ignored heartbeat from " + workerId
+                            + " for a chunk it does not own: " + start + ":" + end);
+                    return false;
+                }
+
+                long now = System.currentTimeMillis();
+                long elapsedMs = now - wh.lastSeen;
+                long hashesDiff = hashesDone - wh.lastHashCount;
+
+                if (hashesDiff > 0) {
+                    totalHashesComputed.addAndGet(hashesDiff);
+                }
+
+                if (elapsedMs > 0 && hashesDiff >= 0) {
+                    wh.hashesPerSec = (long) (hashesDiff * 1000.0 / elapsedMs);
+                }
+
+                wh.lastHashCount = hashesDone;
+                wh.lastSeen = now;
+                return false;
+            }
+
+            case Protocol.RESULT: {
+                requireFields(p, 5, "RESULT");
+                long start = Long.parseLong(p[1]);
+                long end = Long.parseLong(p[2]);
+                String outcome = p[3];
+
+                WorkerHandle wh = workers.get(workerId);
+                if (wh == null) {
+                    System.out.println("[!] Ignored RESULT from unregistered worker: " + workerId);
+                    return false;
+                }
+
+                long hashesComputed;
+                if ("FOUND".equals(outcome)) {
+                    requireFields(p, 6, "RESULT|FOUND");
+                    hashesComputed = Long.parseLong(p[5]);
+                } else if ("NOT_FOUND".equals(outcome)) {
+                    hashesComputed = Long.parseLong(p[4]);
+                } else {
+                    throw new IllegalArgumentException("Unknown RESULT outcome: " + outcome);
+                }
+
+                if (!chunkManager.complete(start, end, workerId)) {
+                    System.out.println("[!] Rejected RESULT from " + workerId
+                            + " for a chunk it no longer owns: " + start + ":" + end);
+                    return false;
+                }
+
+                // Add only hashes not already counted through heartbeats.
+                long remainingHashes = hashesComputed - wh.lastHashCount;
+
+                if (remainingHashes > 0) {
+                    totalHashesComputed.addAndGet(remainingHashes);
+                }
+
+                wh.lastHashCount = hashesComputed;
+
+                synchronized (found) {
+                    if ("NOT_FOUND".equals(outcome)
+                            && !found.get()
+                            && !notFound
+                            && chunkManager.isExhausted()) {
+
+                        notFound = true;
+                        completionTime = System.currentTimeMillis();
+
+                        System.out.println("[!] SEARCH COMPLETED: PASSWORD NOT FOUND");
+                    }
+                }
+
+                if ("FOUND".equals(outcome)) {
+                    String password = p[4];
+
+                    synchronized (found) {
+                        if (!found.get()) {
+                            foundPassword = password;
+                            foundByWorker = workerId;
+                            completionTime = System.currentTimeMillis();
+                            found.set(true);
+
+                            wh.status = "found";
+
+                            System.out.println("[!] PASSWORD FOUND by "
+                                    + workerId + ": " + password);
+
+                            broadcastAbort(password);
+                        }
+                    }
+
+                } else {
+                    wh.status = "idle";
+                    wh.lastSeen = System.currentTimeMillis();
+                }
+
+                return false;
+            }
+
+            case Protocol.DISCONNECT: {
+                WorkerHandle wh = workers.get(workerId);
+
+                if (wh != null) {
+                    wh.lastSeen = System.currentTimeMillis();
+
+                    if ("found".equals(wh.status)) {
+                        // Keep found status.
+                    } else if (found.get()) {
+                        wh.status = "aborted";
+                    } else {
+                        wh.status = "completed";
+                    }
+                }
+
+                transport.close();
+                return true;
+            }
+
+            default:
+                System.out.println("[!] Unknown protocol message from "
+                        + (workerId == null ? transport.remoteAddress() : workerId)
+                        + ": " + p[0]);
+                return false;
+        }
+    }
+
+    private static void requireFields(String[] parts, int minimum, String messageType) {
+        if (parts.length < minimum) {
+            throw new IllegalArgumentException(messageType + " needs at least "
+                    + minimum + " fields, got " + parts.length);
         }
     }
 

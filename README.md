@@ -17,13 +17,17 @@ distributed-hash-cracker/
 │   │   ├── KeyspaceUtil.java   # index <-> candidate-string conversion (base-N)
 │   │   └── HashCracker.java    # the thread-safe, lock-free SHA-256 brute-force engine
 │   ├── coordinator/
-│   │   ├── Coordinator.java    # TCP server + dashboard HTTP server + ABORT broadcast
+│   │   ├── Coordinator.java    # TCP + WebSocket servers, dashboard, ABORT broadcast
 │   │   ├── ChunkManager.java   # chunk queue, leases, fault-tolerant re-queueing
-│   │   └── WorkerHandle.java   # per-connected-worker state
+│   │   ├── WorkerHandle.java   # per-connected-worker state (transport-neutral)
+│   │   └── transport/          # WorkerTransport + TCP/WebSocket adapters
 │   └── worker/
 │       └── Worker.java         # compute client: registers, pulls chunks, reports back
 ├── dashboard/
 │   └── index.html              # Bonus A dashboard (fetches /api/status every second)
+├── mobile_worker/              # Flutter Android mobile worker (see its README)
+├── docs/
+│   └── mobile-worker-integration.md
 ├── bin/                        # compiled .class files land here
 └── README.md
 ```
@@ -48,12 +52,15 @@ Terminal 1 (coordinator), from the project root so the relative
 `dashboard/index.html` path resolves:
 
 ```bash
-java -cp bin hashcracker.coordinator.Coordinator <targetHashHex> <length> <workerPort> [dashboardPort] [charset] [chunkSize]
+java -cp bin hashcracker.coordinator.Coordinator <targetHashHex> <length> <workerPort> [dashboardPort] [charset] [chunkSize] [webSocketPort]
 
 # Example — the "Lower bound" test vector (password "aaaaa"):
 java -cp bin hashcracker.coordinator.Coordinator \
   ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2 5 5000 8080
 ```
+
+The optional 7th argument is the mobile WebSocket port (default `5001`). It
+must differ from the Java-worker port and the dashboard port.
 
 Terminal 2 (worker):
 
@@ -94,6 +101,7 @@ Open **http://localhost:8080** for the live dashboard.
 | Dynamic worker registration mid-execution | `Protocol.REGISTER`, handled identically whenever a new socket connects — no special-casing for "join mid-run" |
 | **Req 3** — global cancellation within 1s | `Coordinator.broadcastAbort` pushes `ABORT` directly over every open socket the instant a match is reported; `Worker` polls its incoming queue every 1s (and the hash loop checks the flag every 256 iterations) while mid-chunk |
 | Bonus A — live dashboard | `Coordinator.startDashboard` (embedded `com.sun.net.httpserver.HttpServer`, zero extra dependencies) serving `/api/status` JSON + `dashboard/index.html` |
+| Bonus B — heterogeneous mobile worker | `mobile_worker/` Flutter app + `coordinator/transport/WebSocket*`; same `Protocol`, same `ChunkManager`, same ABORT broadcast |
 
 ## 6. Standard test vectors
 
@@ -112,6 +120,10 @@ implementation during development:
 The **cluster stress** vector (live, instructor-supplied `L=6`) is run the same
 way; just pass its hash and `length=6` as the coordinator's arguments.
 
+The Flutter Mobile Worker reuses the same lower-bound, upper-bound and medium
+vectors in `mobile_worker/test/hash_cracker_engine_test.dart`, so both the Java
+and Dart implementations are checked against identical expectations.
+
 ## 7. Report (25%) — what to pull from this implementation
 
 - **Hardware specs per device**: print from each worker's console banner
@@ -127,22 +139,53 @@ way; just pass its hash and `length=6` as the coordinator's arguments.
 - **Fault tolerance & cancellation protocol**: described in section 5 above —
   point to `ChunkManager.requeueTimedOut` and `Coordinator.broadcastAbort`.
 
-## 8. Extending to Bonus B (heterogeneous mobile devices) — not implemented here
+## 8. Bonus B — Flutter Android Mobile Worker (implemented)
 
-The wire protocol (`Protocol.java`) is plain newline-delimited text over a raw
-TCP socket, which a browser can't open directly. To add phones/tablets as
-workers without changing the coordinator's core logic, the cleanest path is:
+`mobile_worker/` contains a real Flutter worker, not just a monitoring client. It
+registers with the *same* Coordinator, requests chunks, hashes them with SHA-256
+in Dart isolates, sends heartbeats and reports results/ABORT exactly like a Java
+Worker.
 
-1. Add a `WebSocket` endpoint alongside the existing `HttpServer` dashboard
-   (e.g. via `java.net.http` or a small WebSocket library) that speaks the same
-   `Protocol` messages framed as WebSocket text frames instead of raw socket lines.
-2. Ship a small browser page (a Web Worker computing SHA-256 via
-   `crypto.subtle.digest`) that registers, requests chunks, and reports results
-   exactly like `Worker.java` does — just in JavaScript.
-3. Have the coordinator hand smaller chunks to phone-class clients (track a
-   rolling hashes/sec per worker — already computed in `WorkerHandle` — and size
-   the next chunk inversely to it) so a slow phone never becomes a straggler.
+### What changed on the Java side
 
-This is a genuine second subsystem (a WebSocket server + a JS compute client) and
-was left out of this delivery to keep the core, required system solid and fully
-tested; happy to build it out next if you want Bonus B as well.
+The original TCP listener, protocol lines, chunk leasing, dashboard and ABORT
+broadcast were preserved. The additions are:
+
+- `src/hashcracker/coordinator/transport/WorkerTransport.java` — shared
+  send/receive/lifecycle contract;
+- `TcpWorkerTransport` — the original line-based framing;
+- `WebSocketServer` + `WebSocketWorkerTransport` — a dependency-free RFC 6455
+  endpoint for mobile clients;
+- `Coordinator` now routes both transports through one message loop, and
+  `WorkerHandle` sends through the transport abstraction;
+- `ChunkManager` now validates that heartbeat/result senders still own the lease.
+
+No new Java dependencies or build-system changes were introduced. See
+[`docs/mobile-worker-integration.md`](docs/mobile-worker-integration.md) for the
+design and [`mobile_worker/README.md`](mobile_worker/README.md) for Flutter setup,
+architecture, APK build and tests.
+
+### Flutter structure
+
+The mobile app uses a small feature-first layout: `features/worker/data`
+(WebSocket transport, protocol models, SHA-256 isolate engine),
+`features/worker/logic` (one `WorkerCubit` plus `WorkerState`) and
+`features/worker/ui` (connection screen and dashboard). Shared colors, theme,
+responsive helpers and widgets live in `core/`. There is no separate domain
+layer, repository interface or use-case layer; the Cubit calls the concrete
+repository and hash engine directly. See `mobile_worker/README.md` for the full
+tree.
+
+### Run the mobile worker
+
+```powershell
+# Coordinator: raw TCP 5000, dashboard 8081, mobile WebSocket 5001
+java -cp bin hashcracker.coordinator.Coordinator <hash> <length> 5000 8081 "abcdefghijklmnopqrstuvwxyz0123456789" 500000 5001
+
+cd mobile_worker
+flutter pub get
+flutter run -d <android-device-id>
+```
+
+Enter the Coordinator's LAN IP and the mobile port `5001`. Build an APK with
+`flutter build apk --release`.

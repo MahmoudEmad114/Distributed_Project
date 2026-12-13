@@ -1,8 +1,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- The worker connects to the coordinator over the local network. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+
     <application
-        android:label="mobile_worker"
+        android:label="Mobile Worker"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

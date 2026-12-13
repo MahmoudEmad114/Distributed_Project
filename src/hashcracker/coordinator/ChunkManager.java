@@ -58,15 +58,26 @@ public class ChunkManager {
         return c;
     }
 
-    public synchronized void heartbeat(long start, long end) {
+    /** Refreshes a lease only when the sender really owns that chunk. */
+    public synchronized boolean heartbeat(long start, long end, String workerId) {
         Lease l = leased.get(key(start, end));
-        if (l != null) l.lastHeartbeat = System.currentTimeMillis();
+        if (l == null || !l.workerId.equals(workerId)) {
+            return false;
+        }
+        l.lastHeartbeat = System.currentTimeMillis();
+        return true;
     }
 
-    public synchronized void complete(long start, long end) {
-        if (leased.remove(key(start, end)) != null) {
-            completedChunks++;
+    /** Completes a lease only when the sender really owns that chunk. */
+    public synchronized boolean complete(long start, long end, String workerId) {
+        String key = key(start, end);
+        Lease l = leased.get(key);
+        if (l == null || !l.workerId.equals(workerId)) {
+            return false;
         }
+        leased.remove(key);
+        completedChunks++;
+        return true;
     }
 
     /** Scans every outstanding lease and re-queues any whose heartbeat has

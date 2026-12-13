@@ -147,6 +147,10 @@ If the result is `False`, check:
 java -cp bin hashcracker.worker.Worker 192.168.1.4 5000 worker1
 ```
 
+> The Coordinator also exposes the same jobs to the Flutter **Mobile Worker**
+> over WebSocket port **5001** (configurable as the 7th Coordinator argument).
+> See section 3A below.
+
 Each Worker must have a unique ID.
 
 Examples:
@@ -168,6 +172,50 @@ java -cp bin hashcracker.worker.Worker 192.168.1.4 5000 worker3
 ```powershell
 java -cp bin hashcracker.worker.Worker 192.168.1.4 5000 worker4
 ```
+
+---
+
+## 3A. Mobile Worker (Flutter Android)
+
+The `mobile_worker/` folder contains a Flutter app that behaves like a normal
+worker: it registers, receives chunks, hashes them in Dart isolates and reports
+results/heartbeats. It uses WebSocket port **5001** by default.
+
+### Coordinator firewall rule for mobile
+
+Run PowerShell as Administrator on the Coordinator laptop:
+
+```powershell
+New-NetFirewallRule `
+  -DisplayName "HashCracker Mobile WebSocket" `
+  -Direction Inbound `
+  -Protocol TCP `
+  -LocalPort 5001 `
+  -Action Allow
+```
+
+### Run the app
+
+```powershell
+cd mobile_worker
+flutter pub get
+flutter run -d <android-device-id>
+```
+
+Enter the Coordinator's LAN IP (for example `192.168.1.4`) and port `5001`, then
+press **Connect**. The phone must be on the same Wi-Fi/LAN as the Coordinator.
+
+A prebuilt APK can be produced with:
+
+```powershell
+flutter build apk --release
+```
+
+The output is
+`mobile_worker/build/app/outputs/flutter-apk/app-release.apk`.
+
+> Do not enter the Java worker port `5000` in the mobile app; Java Workers still
+> use TCP 5000, while Flutter uses the WebSocket port `5001`.
 
 ---
 
