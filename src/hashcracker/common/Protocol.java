@@ -15,6 +15,7 @@ public class Protocol {
     public static final String DISCONNECT = "DISCONNECT";
 
     // Coordinator -> Worker
+    public static final String REGISTER_OK = "REGISTER_OK";
     public static final String CHUNK = "CHUNK";
     public static final String NO_MORE_WORK = "NO_MORE_WORK";
     public static final String SEARCH_COMPLETE = "SEARCH_COMPLETE";
@@ -31,6 +32,7 @@ public class Protocol {
      * DISCONNECT
      *
      * CHUNK|start|end|targetHex|charset|length
+     * REGISTER_OK
      * NO_MORE_WORK
      * SEARCH_COMPLETE|NOT_FOUND
      * ABORT|password

@@ -20,23 +20,28 @@ class AppStatusBadge extends StatelessWidget {
     final AppResponsive r = AppResponsive.of(context);
 
     return Container(
-      padding: EdgeInsets.symmetric(horizontal: r.w(10), vertical: r.h(6)),
+      padding: EdgeInsets.symmetric(horizontal: r.w(9), vertical: r.h(5)),
       decoration: BoxDecoration(
-        color: background ?? color.withValues(alpha: 0.1),
+        color: background ?? color.withValues(alpha: 0.15),
         borderRadius: BorderRadius.circular(r.w(100)),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           Container(
-            width: r.w(7),
-            height: r.w(7),
+            width: r.w(6),
+            height: r.w(6),
             decoration: BoxDecoration(color: color, shape: BoxShape.circle),
           ),
-          SizedBox(width: r.w(6)),
+          SizedBox(width: r.w(5)),
           Text(
-            label,
-            style: AppStyles.label.copyWith(color: color, fontSize: r.sp(12)),
+            label.toUpperCase(),
+            style: AppStyles.label.copyWith(
+              color: color,
+              fontSize: r.sp(10),
+              letterSpacing: 0.7,
+            ),
           ),
         ],
       ),

@@ -25,18 +25,11 @@ class AppCard extends StatelessWidget {
       width: double.infinity,
       padding:
           padding ??
-          EdgeInsets.symmetric(horizontal: r.w(16), vertical: r.h(16)),
+          EdgeInsets.symmetric(horizontal: r.w(14), vertical: r.h(14)),
       decoration: BoxDecoration(
         color: color,
-        borderRadius: BorderRadius.circular(r.w(18)),
+        borderRadius: BorderRadius.circular(r.w(10)),
         border: Border.all(color: borderColor),
-        boxShadow: <BoxShadow>[
-          BoxShadow(
-            color: AppColors.textPrimary.withValues(alpha: 0.035),
-            blurRadius: r.w(18),
-            offset: Offset(0, r.h(6)),
-          ),
-        ],
       ),
       child: child,
     );

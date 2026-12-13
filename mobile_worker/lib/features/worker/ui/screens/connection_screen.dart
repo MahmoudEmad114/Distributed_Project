@@ -8,9 +8,11 @@ import '../../../../core/theme/app_colors.dart';
 import '../../../../core/theme/app_styles.dart';
 import '../../../../core/widgets/app_card.dart';
 import '../../../../core/widgets/app_primary_button.dart';
+import '../../../../core/widgets/app_status_badge.dart';
 import '../../../../core/widgets/app_text_field.dart';
 import '../../logic/worker_cubit.dart';
 import '../../logic/worker_state.dart';
+import '../widgets/worker_status_style.dart';
 
 class ConnectionScreen extends StatefulWidget {
   const ConnectionScreen({super.key, required this.state});
@@ -64,8 +66,12 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
   @override
   Widget build(BuildContext context) {
     final AppResponsive r = AppResponsive.of(context);
-    final bool isConnecting = widget.state.status == WorkerStatus.connecting;
-    final String? error = _localError ?? widget.state.errorMessage;
+    final WorkerState state = widget.state;
+    final bool isBusy =
+        state.status == WorkerStatus.connecting ||
+        state.status == WorkerStatus.registering ||
+        state.status == WorkerStatus.reconnecting;
+    final String? error = _localError ?? state.errorMessage;
 
     return Scaffold(
       body: SafeArea(
@@ -73,21 +79,21 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
           builder: (BuildContext context, BoxConstraints constraints) {
             return SingleChildScrollView(
               padding: EdgeInsets.symmetric(
-                horizontal: r.w(22),
-                vertical: r.h(26),
+                horizontal: r.w(18),
+                vertical: r.h(22),
               ),
               child: Center(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxWidth: r.w(460),
-                    minHeight: constraints.maxHeight - r.h(52),
+                    minHeight: constraints.maxHeight - r.h(44),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: <Widget>[
                       _Header(r: r),
-                      SizedBox(height: r.h(26)),
+                      SizedBox(height: r.h(22)),
                       AppCard(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -95,64 +101,83 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                             Text(
                               'Coordinator connection',
                               style: AppStyles.title.copyWith(
-                                fontSize: r.sp(16),
+                                fontSize: r.sp(15),
                               ),
                             ),
-                            SizedBox(height: r.h(6)),
+                            SizedBox(height: r.h(5)),
                             Text(
-                              'Enter the LAN address of the machine running the '
+                              'Use the LAN address of the machine running the '
                               'Java Coordinator and its mobile WebSocket port.',
                               style: AppStyles.body.copyWith(
-                                fontSize: r.sp(13.5),
+                                fontSize: r.sp(12.5),
                               ),
                             ),
-                            SizedBox(height: r.h(18)),
+                            SizedBox(height: r.h(16)),
                             AppTextField(
                               controller: _hostController,
                               label: 'Coordinator IP address',
                               hint: '192.168.1.10',
                               keyboardType: TextInputType.url,
                               textInputAction: TextInputAction.next,
-                              enabled: !isConnecting,
+                              enabled: !isBusy,
                               prefixIcon: Icons.lan_outlined,
                             ),
-                            SizedBox(height: r.h(14)),
+                            SizedBox(height: r.h(12)),
                             AppTextField(
                               controller: _portController,
                               label: 'Port',
-                              hint: '5001',
+                              hint: AppConstants.defaultCoordinatorPort,
                               keyboardType: TextInputType.number,
                               textInputAction: TextInputAction.done,
                               inputFormatters: <TextInputFormatter>[
                                 FilteringTextInputFormatter.digitsOnly,
                               ],
-                              enabled: !isConnecting,
+                              enabled: !isBusy,
                               prefixIcon: Icons.settings_ethernet_rounded,
                               onSubmitted: (_) => _connect(),
                             ),
+                            SizedBox(height: r.h(6)),
+                            Text(
+                              'Endpoint: ws://<coordinator-ip>:'
+                              '${AppConstants.defaultCoordinatorPort}/',
+                              style: AppStyles.mono.copyWith(
+                                fontSize: r.sp(10.5),
+                                color: AppColors.textMuted,
+                              ),
+                            ),
+                            SizedBox(height: r.h(14)),
+                            _ConnectionStatus(
+                              state: state,
+                              isBusy: isBusy,
+                              r: r,
+                            ),
                             if (error != null && error.isNotEmpty) ...<Widget>[
-                              SizedBox(height: r.h(14)),
+                              SizedBox(height: r.h(10)),
                               _ErrorBanner(message: error, r: r),
                             ],
-                            SizedBox(height: r.h(20)),
+                            SizedBox(height: r.h(16)),
                             AppPrimaryButton(
-                              label: isConnecting ? 'Connecting...' : 'Connect',
-                              isLoading: isConnecting,
+                              label: switch (state.status) {
+                                WorkerStatus.connecting => 'Connecting...',
+                                WorkerStatus.registering => 'Registering...',
+                                WorkerStatus.reconnecting => 'Reconnecting...',
+                                _ => 'Connect',
+                              },
+                              isLoading: isBusy,
                               icon: Icons.play_arrow_rounded,
-                              onPressed: _connect,
+                              onPressed: isBusy ? null : _connect,
                             ),
                           ],
                         ),
                       ),
-                      SizedBox(height: r.h(16)),
-                      _HowItWorks(r: r),
-                      SizedBox(height: r.h(18)),
+                      SizedBox(height: r.h(14)),
                       Text(
-                        'The phone and the coordinator must be on the same '
-                        'Wi-Fi or LAN. The coordinator assigns work automatically; '
-                        'you do not need to enter a hash or password length.',
+                        'The phone and the Coordinator must be on the same '
+                        'Wi-Fi or LAN. The Coordinator assigns chunks '
+                        'automatically, so no hash or password length is '
+                        'entered here.',
                         textAlign: TextAlign.center,
-                        style: AppStyles.caption.copyWith(fontSize: r.sp(11.5)),
+                        style: AppStyles.caption.copyWith(fontSize: r.sp(11)),
                       ),
                     ],
                   ),
@@ -173,33 +198,102 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: <Widget>[
         Container(
-          width: r.w(58),
-          height: r.w(58),
+          width: r.w(10),
+          height: r.w(10),
           decoration: BoxDecoration(
-            color: AppColors.primarySoft,
-            borderRadius: BorderRadius.circular(r.w(18)),
-          ),
-          child: Icon(
-            Icons.bolt_rounded,
-            color: AppColors.primary,
-            size: r.w(30),
+            color: AppColors.success,
+            shape: BoxShape.circle,
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: AppColors.success.withValues(alpha: 0.45),
+                blurRadius: r.w(8),
+                spreadRadius: r.w(2),
+              ),
+            ],
           ),
         ),
-        SizedBox(height: r.h(18)),
-        Text(
-          'Mobile Worker',
-          style: AppStyles.display.copyWith(fontSize: r.sp(30)),
-        ),
-        SizedBox(height: r.h(8)),
-        Text(
-          'Contribute this phone’s CPU to a distributed SHA-256 search.',
-          style: AppStyles.body.copyWith(fontSize: r.sp(14)),
+        SizedBox(width: r.w(10)),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'Mobile Worker',
+                style: AppStyles.display.copyWith(fontSize: r.sp(27)),
+              ),
+              SizedBox(height: r.h(3)),
+              Text(
+                'Distributed SHA-256 hash cracker',
+                style: AppStyles.body.copyWith(fontSize: r.sp(12.5)),
+              ),
+            ],
+          ),
         ),
       ],
+    );
+  }
+}
+
+class _ConnectionStatus extends StatelessWidget {
+  const _ConnectionStatus({
+    required this.state,
+    required this.isBusy,
+    required this.r,
+  });
+
+  final WorkerState state;
+  final bool isBusy;
+  final AppResponsive r;
+
+  @override
+  Widget build(BuildContext context) {
+    final String message = switch (state.status) {
+      WorkerStatus.connecting =>
+        'Opening WebSocket to ws://${state.host}:${state.port}/...',
+      WorkerStatus.registering =>
+        'WebSocket open. Sending REGISTER and waiting for REGISTER_OK...',
+      WorkerStatus.reconnecting =>
+        'Connection lost. Retrying with bounded backoff...',
+      WorkerStatus.disconnected => 'Disconnected. Ready to reconnect.',
+      WorkerStatus.error => 'Connection failed. Check the error below.',
+      _ => 'Enter the Coordinator address to begin.',
+    };
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.symmetric(horizontal: r.w(12), vertical: r.h(10)),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceMuted,
+        borderRadius: BorderRadius.circular(r.w(8)),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: <Widget>[
+          if (isBusy) ...<Widget>[
+            SizedBox(
+              width: r.w(14),
+              height: r.w(14),
+              child: const CircularProgressIndicator(strokeWidth: 2),
+            ),
+            SizedBox(width: r.w(9)),
+          ],
+          AppStatusBadge(
+            label: state.status.label,
+            color: state.status.color,
+            background: state.status.softColor,
+          ),
+          SizedBox(width: r.w(9)),
+          Expanded(
+            child: Text(
+              message,
+              style: AppStyles.caption.copyWith(fontSize: r.sp(11.5)),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
@@ -214,17 +308,18 @@ class _ErrorBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       width: double.infinity,
-      padding: EdgeInsets.symmetric(horizontal: r.w(12), vertical: r.h(10)),
+      padding: EdgeInsets.symmetric(horizontal: r.w(12), vertical: r.h(9)),
       decoration: BoxDecoration(
         color: AppColors.dangerSoft,
-        borderRadius: BorderRadius.circular(r.w(12)),
+        borderRadius: BorderRadius.circular(r.w(8)),
+        border: Border.all(color: AppColors.danger.withValues(alpha: 0.35)),
       ),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Icon(
             Icons.error_outline_rounded,
-            size: r.w(18),
+            size: r.w(17),
             color: AppColors.danger,
           ),
           SizedBox(width: r.w(8)),
@@ -233,81 +328,12 @@ class _ErrorBanner extends StatelessWidget {
               message,
               style: AppStyles.body.copyWith(
                 color: AppColors.danger,
-                fontSize: r.sp(12.5),
+                fontSize: r.sp(12),
               ),
             ),
           ),
         ],
       ),
-    );
-  }
-}
-
-class _HowItWorks extends StatelessWidget {
-  const _HowItWorks({required this.r});
-
-  final AppResponsive r;
-
-  @override
-  Widget build(BuildContext context) {
-    return AppCard(
-      color: AppColors.surfaceMuted,
-      borderColor: AppColors.surfaceMuted,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Text(
-            'How it works',
-            style: AppStyles.label.copyWith(
-              color: AppColors.textPrimary,
-              fontSize: r.sp(12.5),
-            ),
-          ),
-          SizedBox(height: r.h(12)),
-          _Step(
-            r: r,
-            icon: Icons.assignment_outlined,
-            text: 'The coordinator assigns a chunk of the keyspace.',
-          ),
-          SizedBox(height: r.h(10)),
-          _Step(
-            r: r,
-            icon: Icons.memory_rounded,
-            text: 'This device hashes candidates in parallel isolates.',
-          ),
-          SizedBox(height: r.h(10)),
-          _Step(
-            r: r,
-            icon: Icons.sync_rounded,
-            text: 'Progress, heartbeats and results are reported back.',
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Step extends StatelessWidget {
-  const _Step({required this.r, required this.icon, required this.text});
-
-  final AppResponsive r;
-  final IconData icon;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Icon(icon, size: r.w(17), color: AppColors.primary),
-        SizedBox(width: r.w(9)),
-        Expanded(
-          child: Text(
-            text,
-            style: AppStyles.body.copyWith(fontSize: r.sp(12.5)),
-          ),
-        ),
-      ],
     );
   }
 }

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../responsive/app_responsive.dart';
+import '../theme/app_colors.dart';
 import '../theme/app_styles.dart';
 
 class AppTextField extends StatelessWidget {
@@ -37,8 +38,11 @@ class AppTextField extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
-        Text(label, style: AppStyles.label.copyWith(fontSize: r.sp(12))),
-        SizedBox(height: r.h(7)),
+        Text(
+          label.toUpperCase(),
+          style: AppStyles.label.copyWith(fontSize: r.sp(10.5)),
+        ),
+        SizedBox(height: r.h(6)),
         TextField(
           controller: controller,
           keyboardType: keyboardType,
@@ -52,11 +56,7 @@ class AppTextField extends StatelessWidget {
             hintText: hint,
             prefixIcon: prefixIcon == null
                 ? null
-                : Icon(
-                    prefixIcon,
-                    size: r.w(19),
-                    color: Theme.of(context).colorScheme.primary,
-                  ),
+                : Icon(prefixIcon, size: r.w(18), color: AppColors.textMuted),
           ),
         ),
       ],

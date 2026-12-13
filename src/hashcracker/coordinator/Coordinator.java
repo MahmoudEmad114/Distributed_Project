@@ -3,6 +3,7 @@ package hashcracker.coordinator;
 import hashcracker.common.*;
 import hashcracker.coordinator.transport.TcpWorkerTransport;
 import hashcracker.coordinator.transport.WebSocketServer;
+import hashcracker.coordinator.transport.WebSocketWorkerTransport;
 import hashcracker.coordinator.transport.WorkerTransport;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -347,6 +348,9 @@ public class Coordinator {
                         + ", IP: " + wh.ipAddress
                         + ", " + cores + " cores, "
                         + (transport instanceof TcpWorkerTransport ? "TCP" : "WebSocket") + ")");
+                if (transport instanceof WebSocketWorkerTransport) {
+                    wh.send(Protocol.build(Protocol.REGISTER_OK));
+                }
                 if (found.get()) wh.send(Protocol.build(Protocol.ABORT, foundPassword));
                 return false;
             }

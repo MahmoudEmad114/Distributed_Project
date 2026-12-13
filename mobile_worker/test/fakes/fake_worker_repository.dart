@@ -14,8 +14,15 @@ class FakeWorkerRepository extends WorkerRepository {
   String? host;
   int? port;
   String? workerId;
+  String? hostname;
+  int? cores;
   Object? connectError;
+  Object? registerError;
+  Completer<void>? connectGate;
+  Completer<void>? registerGate;
   bool connected = false;
+  int connectCalls = 0;
+  int registerCalls = 0;
   int requestChunkCalls = 0;
   int disconnectCalls = 0;
   bool disposed = false;
@@ -28,20 +35,37 @@ class FakeWorkerRepository extends WorkerRepository {
   Stream<CoordinatorEvent> get events => _events.stream;
 
   @override
-  Future<void> connect({
-    required String host,
-    required int port,
-    required String workerId,
-    required String hostname,
-    required int cores,
-  }) async {
+  Future<void> connect({required String host, required int port}) async {
+    connectCalls++;
+    final Completer<void>? gate = connectGate;
+    if (gate != null) {
+      await gate.future;
+    }
     if (connectError != null) {
       throw connectError!;
     }
     this.host = host;
     this.port = port;
-    this.workerId = workerId;
     connected = true;
+  }
+
+  @override
+  Future<void> register({
+    required String workerId,
+    required String hostname,
+    required int cores,
+  }) async {
+    registerCalls++;
+    final Completer<void>? gate = registerGate;
+    if (gate != null) {
+      await gate.future;
+    }
+    if (registerError != null) {
+      throw registerError!;
+    }
+    this.workerId = workerId;
+    this.hostname = hostname;
+    this.cores = cores;
   }
 
   @override

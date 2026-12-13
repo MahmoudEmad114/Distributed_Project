@@ -2,13 +2,15 @@ import '../data/models/chunk.dart';
 
 enum WorkerStatus {
   initial,
+  disconnected,
   connecting,
+  registering,
   connected,
+  reconnecting,
   idle,
   working,
   completed,
   cancelled,
-  disconnected,
   error,
 }
 
@@ -29,6 +31,7 @@ class WorkerState {
     required this.isConnected,
     required this.host,
     required this.port,
+    required this.cores,
     required this.workerId,
     required this.chunk,
     required this.hashesDone,
@@ -45,6 +48,7 @@ class WorkerState {
       isConnected = false,
       host = '',
       port = 0,
+      cores = 0,
       workerId = null,
       chunk = null,
       hashesDone = 0,
@@ -59,6 +63,7 @@ class WorkerState {
   final bool isConnected;
   final String host;
   final int port;
+  final int cores;
   final String? workerId;
   final ChunkTask? chunk;
   final int hashesDone;
@@ -83,6 +88,7 @@ class WorkerState {
     bool? isConnected,
     String? host,
     int? port,
+    int? cores,
     Object? workerId = _unset,
     Object? chunk = _unset,
     int? hashesDone,
@@ -98,6 +104,7 @@ class WorkerState {
       isConnected: isConnected ?? this.isConnected,
       host: host ?? this.host,
       port: port ?? this.port,
+      cores: cores ?? this.cores,
       workerId: identical(workerId, _unset)
           ? this.workerId
           : workerId as String?,

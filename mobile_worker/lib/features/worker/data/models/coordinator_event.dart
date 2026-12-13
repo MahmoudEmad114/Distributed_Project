@@ -12,6 +12,10 @@ class ChunkAssigned extends CoordinatorEvent {
   final ChunkTask task;
 }
 
+class RegistrationAccepted extends CoordinatorEvent {
+  const RegistrationAccepted();
+}
+
 class NoMoreWork extends CoordinatorEvent {
   const NoMoreWork();
 }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -26,7 +28,7 @@ class WorkerScreen extends StatelessWidget {
     return Scaffold(
       body: SafeArea(
         child: SingleChildScrollView(
-          padding: EdgeInsets.symmetric(horizontal: r.w(18), vertical: r.h(18)),
+          padding: EdgeInsets.symmetric(horizontal: r.w(16), vertical: r.h(16)),
           child: Center(
             child: ConstrainedBox(
               constraints: BoxConstraints(maxWidth: r.w(560)),
@@ -35,38 +37,44 @@ class WorkerScreen extends StatelessWidget {
                 children: <Widget>[
                   _Header(state: state, r: r),
                   SizedBox(height: r.h(16)),
-                  _ConnectionCard(state: state, r: r),
-                  SizedBox(height: r.h(12)),
-                  _TaskCard(state: state, r: r),
                   if (state.status == WorkerStatus.completed ||
                       state.status == WorkerStatus.cancelled) ...<Widget>[
-                    SizedBox(height: r.h(12)),
                     _ResultCard(state: state, r: r),
+                    SizedBox(height: r.h(12)),
                   ],
+                  _MetricsRow(state: state, r: r),
+                  SizedBox(height: r.h(12)),
+                  _ProgressCard(state: state, r: r),
+                  SizedBox(height: r.h(12)),
+                  _TaskCard(state: state, r: r),
+                  SizedBox(height: r.h(12)),
+                  _ConnectionCard(state: state, r: r),
                   SizedBox(height: r.h(12)),
                   _ActivityCard(activity: state.activity, r: r),
-                  SizedBox(height: r.h(16)),
+                  SizedBox(height: r.h(14)),
                   SizedBox(
                     width: double.infinity,
-                    height: r.h(50),
+                    height: r.h(46),
                     child: OutlinedButton.icon(
                       onPressed: () {
                         context.read<WorkerCubit>().disconnect();
                       },
                       icon: Icon(
                         Icons.logout_rounded,
-                        size: r.w(19),
+                        size: r.w(18),
                         color: AppColors.danger,
                       ),
                       label: Text(
                         'Disconnect',
                         style: AppStyles.bodyStrong.copyWith(
                           color: AppColors.danger,
-                          fontSize: r.sp(14.5),
+                          fontSize: r.sp(14),
                         ),
                       ),
                       style: OutlinedButton.styleFrom(
-                        side: const BorderSide(color: AppColors.dangerSoft),
+                        side: BorderSide(
+                          color: AppColors.danger.withValues(alpha: 0.45),
+                        ),
                       ),
                     ),
                   ),
@@ -92,23 +100,43 @@ class _Header extends StatelessWidget {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
+        Container(
+          margin: EdgeInsets.only(top: r.h(5)),
+          width: r.w(9),
+          height: r.w(9),
+          decoration: BoxDecoration(
+            color: state.status.color,
+            shape: BoxShape.circle,
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: state.status.color.withValues(alpha: 0.4),
+                blurRadius: r.w(7),
+                spreadRadius: r.w(1),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(width: r.w(9)),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
                 'Mobile Worker',
-                style: AppStyles.headline.copyWith(fontSize: r.sp(22)),
+                style: AppStyles.headline.copyWith(fontSize: r.sp(20)),
               ),
-              SizedBox(height: r.h(4)),
+              SizedBox(height: r.h(3)),
               Text(
                 state.coordinatorAddress,
-                style: AppStyles.body.copyWith(fontSize: r.sp(12.5)),
+                style: AppStyles.mono.copyWith(
+                  fontSize: r.sp(11.5),
+                  color: AppColors.textSecondary,
+                ),
               ),
             ],
           ),
         ),
-        SizedBox(width: r.w(10)),
+        SizedBox(width: r.w(8)),
         AppStatusBadge(
           label: state.status.label,
           color: state.status.color,
@@ -119,15 +147,59 @@ class _Header extends StatelessWidget {
   }
 }
 
-class _ConnectionCard extends StatelessWidget {
-  const _ConnectionCard({required this.state, required this.r});
+class _MetricsRow extends StatelessWidget {
+  const _MetricsRow({required this.state, required this.r});
 
   final WorkerState state;
   final AppResponsive r;
 
   @override
   Widget build(BuildContext context) {
-    final DateTime? connectedAt = state.connectedAt;
+    return Row(
+      children: <Widget>[
+        Expanded(
+          child: MetricTile(
+            label: 'Hash rate',
+            value: formatRate(state.hashRate),
+            accent: AppColors.success,
+          ),
+        ),
+        SizedBox(width: r.w(8)),
+        Expanded(
+          child: MetricTile(
+            label: 'Hashes done',
+            value: formatCount(state.hashesDone),
+          ),
+        ),
+        SizedBox(width: r.w(8)),
+        Expanded(
+          child: MetricTile(
+            label: 'Progress',
+            value: state.chunk == null ? '—' : formatPercent(state.progress),
+            accent: state.chunk == null
+                ? AppColors.textMuted
+                : AppColors.textPrimary,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ProgressCard extends StatelessWidget {
+  const _ProgressCard({required this.state, required this.r});
+
+  final WorkerState state;
+  final AppResponsive r;
+
+  @override
+  Widget build(BuildContext context) {
+    final ChunkTask? task = state.chunk;
+    final double value = state.progress.clamp(0.0, 1.0).toDouble();
+    final String detail = task == null
+        ? 'No chunk assigned'
+        : '${formatCount(state.hashesDone)} of '
+              '${formatCount(task.size)} candidates';
 
     return AppCard(
       child: Column(
@@ -135,60 +207,46 @@ class _ConnectionCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(Icons.hub_outlined, size: r.w(19), color: AppColors.primary),
-              SizedBox(width: r.w(8)),
               Text(
-                'Connection',
-                style: AppStyles.title.copyWith(fontSize: r.sp(15.5)),
+                'Chunk progress',
+                style: AppStyles.title.copyWith(fontSize: r.sp(13.5)),
+              ),
+              const Spacer(),
+              Text(
+                task == null ? '—' : formatPercent(value),
+                style: AppStyles.bodyStrong.copyWith(
+                  color: task == null ? AppColors.textMuted : AppColors.primary,
+                  fontSize: r.sp(13),
+                ),
               ),
             ],
           ),
           SizedBox(height: r.h(10)),
-          InfoRow(
-            label: 'Coordinator',
-            value: state.coordinatorAddress,
-            monospace: true,
-          ),
-          InfoRow(
-            label: 'Worker ID',
-            value: state.workerId ?? '—',
-            monospace: true,
-          ),
-          InfoRow(
-            label: 'Status',
-            value: state.status.label,
-            valueStyle: AppStyles.bodyStrong.copyWith(
-              color: state.status.color,
+          ClipRRect(
+            borderRadius: BorderRadius.circular(r.w(4)),
+            child: LinearProgressIndicator(
+              value: task == null ? 0 : value,
+              minHeight: r.h(9),
+              color: AppColors.primary,
+              backgroundColor: AppColors.barTrack,
             ),
           ),
-          if (connectedAt != null)
-            InfoRow(
-              label: 'Connected at',
-              value: formatClock(connectedAt),
-              monospace: true,
-            ),
-          if (state.errorMessage != null &&
-              state.errorMessage!.isNotEmpty) ...<Widget>[
-            SizedBox(height: r.h(8)),
-            Container(
-              width: double.infinity,
-              padding: EdgeInsets.symmetric(
-                horizontal: r.w(10),
-                vertical: r.h(8),
-              ),
-              decoration: BoxDecoration(
-                color: AppColors.warningSoft,
-                borderRadius: BorderRadius.circular(r.w(10)),
-              ),
-              child: Text(
-                state.errorMessage!,
-                style: AppStyles.body.copyWith(
-                  color: AppColors.warning,
-                  fontSize: r.sp(12.5),
+          SizedBox(height: r.h(7)),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  detail,
+                  style: AppStyles.caption.copyWith(fontSize: r.sp(11.5)),
                 ),
               ),
-            ),
-          ],
+              if (task != null)
+                Text(
+                  task.rangeLabel,
+                  style: AppStyles.mono.copyWith(fontSize: r.sp(10.5)),
+                ),
+            ],
+          ),
         ],
       ),
     );
@@ -209,28 +267,46 @@ class _TaskCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Icon(
-                Icons.grid_view_rounded,
-                size: r.w(19),
-                color: AppColors.primary,
-              ),
-              SizedBox(width: r.w(8)),
-              Text(
-                task == null ? 'Chunk activity' : 'Current chunk',
-                style: AppStyles.title.copyWith(fontSize: r.sp(15.5)),
-              ),
-            ],
+          Text(
+            'Current chunk',
+            style: AppStyles.title.copyWith(fontSize: r.sp(13.5)),
           ),
-          SizedBox(height: r.h(12)),
+          SizedBox(height: r.h(9)),
           if (task == null)
             _WaitingBody(state: state, r: r)
-          else
-            _ChunkBody(task: task, state: state, r: r),
+          else ...<Widget>[
+            InfoRow(
+              label: 'Range [start, end)',
+              value: task.rangeLabel,
+              monospace: true,
+            ),
+            InfoRow(
+              label: 'Candidates',
+              value: formatCount(task.size),
+              monospace: true,
+            ),
+            InfoRow(label: 'Charset', value: task.charset, monospace: true),
+            InfoRow(
+              label: 'Password length',
+              value: task.length.toString(),
+              monospace: true,
+            ),
+            InfoRow(
+              label: 'Target SHA-256',
+              value: _shortHash(task.targetHash),
+              monospace: true,
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  String _shortHash(String hash) {
+    if (hash.length <= 22) {
+      return hash;
+    }
+    return '${hash.substring(0, 10)}…${hash.substring(hash.length - 8)}';
   }
 }
 
@@ -242,43 +318,45 @@ class _WaitingBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final bool busy = state.status == WorkerStatus.idle;
+    final bool idle = state.status == WorkerStatus.idle;
+    final String message = switch (state.status) {
+      WorkerStatus.completed => 'The cluster-wide search has finished.',
+      WorkerStatus.cancelled => 'The coordinator cancelled the search.',
+      WorkerStatus.idle => 'Waiting for the coordinator to assign a chunk.',
+      _ => 'Waiting for the coordinator to assign a chunk.',
+    };
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: <Widget>[
         Row(
           children: <Widget>[
-            if (busy)
+            if (idle)
               SizedBox(
-                width: r.w(16),
-                height: r.w(16),
+                width: r.w(14),
+                height: r.w(14),
                 child: const CircularProgressIndicator(strokeWidth: 2),
               )
             else
               Icon(
-                Icons.check_circle_outline_rounded,
-                size: r.w(17),
+                Icons.circle_outlined,
+                size: r.w(14),
                 color: AppColors.textMuted,
               ),
-            SizedBox(width: r.w(9)),
+            SizedBox(width: r.w(8)),
             Expanded(
               child: Text(
-                state.status == WorkerStatus.completed
-                    ? 'The search has finished on this worker.'
-                    : state.status == WorkerStatus.cancelled
-                    ? 'The search was cancelled by the coordinator.'
-                    : 'Waiting for the coordinator to assign a chunk.',
-                style: AppStyles.body.copyWith(fontSize: r.sp(13)),
+                message,
+                style: AppStyles.body.copyWith(fontSize: r.sp(12.5)),
               ),
             ),
           ],
         ),
         if (state.hashesDone > 0) ...<Widget>[
-          SizedBox(height: r.h(12)),
+          SizedBox(height: r.h(7)),
           Text(
-            'Last chunk reported ${formatCount(state.hashesDone)} hashes.',
-            style: AppStyles.caption.copyWith(fontSize: r.sp(12)),
+            'Last snapshot: ${formatCount(state.hashesDone)} hashes.',
+            style: AppStyles.caption.copyWith(fontSize: r.sp(11.5)),
           ),
         ],
       ],
@@ -286,89 +364,63 @@ class _WaitingBody extends StatelessWidget {
   }
 }
 
-class _ChunkBody extends StatelessWidget {
-  const _ChunkBody({required this.task, required this.state, required this.r});
+class _ConnectionCard extends StatelessWidget {
+  const _ConnectionCard({required this.state, required this.r});
 
-  final ChunkTask task;
   final WorkerState state;
   final AppResponsive r;
 
   @override
   Widget build(BuildContext context) {
-    final bool active = state.status == WorkerStatus.working;
+    final DateTime? connectedAt = state.connectedAt;
+    final String device = state.cores > 0
+        ? '${_capitalize(Platform.operatingSystem)} · '
+              '${state.cores} logical cores'
+        : _capitalize(Platform.operatingSystem);
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        InfoRow(label: 'Chunk ID', value: task.id, monospace: true),
-        InfoRow(
-          label: 'Range [start, end)',
-          value: task.rangeLabel,
-          monospace: true,
-        ),
-        InfoRow(
-          label: 'Candidates',
-          value: formatCount(task.size),
-          monospace: true,
-        ),
-        InfoRow(
-          label: 'Charset / length',
-          value: '${task.charset} · ${task.length}',
-          monospace: true,
-        ),
-        SizedBox(height: r.h(14)),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(r.w(8)),
-          child: LinearProgressIndicator(
-            value: state.progress.clamp(0, 1).toDouble(),
-            minHeight: r.h(8),
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            'Connection',
+            style: AppStyles.title.copyWith(fontSize: r.sp(13.5)),
           ),
-        ),
-        SizedBox(height: r.h(7)),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: <Widget>[
-            Text(
-              active ? 'Hashing candidates...' : 'Finished',
-              style: AppStyles.caption.copyWith(fontSize: r.sp(11.5)),
+          SizedBox(height: r.h(7)),
+          InfoRow(
+            label: 'Coordinator',
+            value: state.coordinatorAddress,
+            monospace: true,
+          ),
+          InfoRow(
+            label: 'Worker ID',
+            value: state.workerId ?? '—',
+            monospace: true,
+          ),
+          InfoRow(
+            label: 'Worker status',
+            value: state.status.label,
+            valueStyle: AppStyles.bodyStrong.copyWith(
+              color: state.status.color,
             ),
-            Text(
-              formatPercent(state.progress),
-              style: AppStyles.label.copyWith(
-                color: AppColors.primary,
-                fontSize: r.sp(11.5),
-              ),
+          ),
+          InfoRow(label: 'Device', value: device),
+          if (connectedAt != null)
+            InfoRow(
+              label: 'Connected at',
+              value: formatClock(connectedAt),
+              monospace: true,
             ),
-          ],
-        ),
-        SizedBox(height: r.h(14)),
-        Row(
-          children: <Widget>[
-            Expanded(
-              child: MetricTile(
-                label: 'Hashes done',
-                value: formatCount(state.hashesDone),
-              ),
-            ),
-            SizedBox(width: r.w(8)),
-            Expanded(
-              child: MetricTile(
-                label: 'Hash rate',
-                value: formatRate(state.hashRate),
-                accent: AppColors.success,
-              ),
-            ),
-            SizedBox(width: r.w(8)),
-            Expanded(
-              child: MetricTile(
-                label: 'Progress',
-                value: formatPercent(state.progress),
-              ),
-            ),
-          ],
-        ),
-      ],
+        ],
+      ),
     );
+  }
+
+  String _capitalize(String value) {
+    if (value.isEmpty) {
+      return value;
+    }
+    return '${value[0].toUpperCase()}${value.substring(1)}';
   }
 }
 
@@ -388,10 +440,12 @@ class _ResultCard extends StatelessWidget {
         ? AppColors.success
         : cancelled
         ? AppColors.warning
-        : AppColors.warning;
+        : AppColors.danger;
     final Color background = found
         ? AppColors.successSoft
-        : AppColors.warningSoft;
+        : cancelled
+        ? AppColors.warningSoft
+        : AppColors.dangerSoft;
     final IconData icon = found
         ? Icons.key_rounded
         : cancelled
@@ -406,53 +460,60 @@ class _ResultCard extends StatelessWidget {
     final String message = found
         ? 'The password was reported to the coordinator.'
         : cancelled
-        ? 'The coordinator ended the search. The interrupted chunk was '
-              'not reported as completed.'
+        ? 'The coordinator ended the search. The interrupted chunk was not '
+              'reported as completed.'
         : 'No matching password was found in the keyspace.';
 
     return AppCard(
       color: background,
-      borderColor: background,
+      borderColor: color.withValues(alpha: 0.35),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(icon, size: r.w(20), color: color),
+              Icon(icon, size: r.w(18), color: color),
               SizedBox(width: r.w(8)),
               Text(
                 title,
                 style: AppStyles.title.copyWith(
                   color: color,
-                  fontSize: r.sp(15),
+                  fontSize: r.sp(14),
                 ),
               ),
             ],
           ),
-          SizedBox(height: r.h(10)),
+          SizedBox(height: r.h(8)),
           if (found)
             Container(
               width: double.infinity,
               padding: EdgeInsets.symmetric(
                 horizontal: r.w(12),
-                vertical: r.h(10),
+                vertical: r.h(9),
               ),
               decoration: BoxDecoration(
-                color: AppColors.surface,
-                borderRadius: BorderRadius.circular(r.w(10)),
+                color: AppColors.background,
+                borderRadius: BorderRadius.circular(r.w(8)),
+                border: Border.all(color: AppColors.border),
               ),
               child: Text(
                 state.foundPassword!,
                 style: AppStyles.mono.copyWith(
                   fontSize: r.sp(16),
                   fontWeight: FontWeight.w700,
-                  color: AppColors.textPrimary,
+                  color: AppColors.success,
                   letterSpacing: 1,
                 ),
               ),
             ),
-          if (found) SizedBox(height: r.h(10)),
-          Text(message, style: AppStyles.body.copyWith(fontSize: r.sp(12.5))),
+          if (found) SizedBox(height: r.h(8)),
+          Text(
+            message,
+            style: AppStyles.body.copyWith(
+              fontSize: r.sp(12),
+              color: AppColors.textSecondary,
+            ),
+          ),
         ],
       ),
     );
@@ -467,31 +528,21 @@ class _ActivityCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final List<ActivityEntry> entries = activity.take(10).toList();
+    final List<ActivityEntry> entries = activity.take(12).toList();
 
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Row(
-            children: <Widget>[
-              Icon(
-                Icons.receipt_long_outlined,
-                size: r.w(19),
-                color: AppColors.primary,
-              ),
-              SizedBox(width: r.w(8)),
-              Text(
-                'Recent activity',
-                style: AppStyles.title.copyWith(fontSize: r.sp(15.5)),
-              ),
-            ],
+          Text(
+            'Recent activity',
+            style: AppStyles.title.copyWith(fontSize: r.sp(13.5)),
           ),
-          SizedBox(height: r.h(10)),
+          SizedBox(height: r.h(8)),
           if (entries.isEmpty)
             Text(
               'No activity yet.',
-              style: AppStyles.body.copyWith(fontSize: r.sp(12.5)),
+              style: AppStyles.body.copyWith(fontSize: r.sp(12)),
             )
           else
             ...entries.map(
@@ -503,7 +554,7 @@ class _ActivityCard extends StatelessWidget {
                     Text(
                       formatClock(entry.time),
                       style: AppStyles.mono.copyWith(
-                        fontSize: r.sp(10.5),
+                        fontSize: r.sp(10),
                         color: AppColors.textMuted,
                       ),
                     ),
@@ -512,7 +563,7 @@ class _ActivityCard extends StatelessWidget {
                       child: Text(
                         entry.message,
                         style: AppStyles.body.copyWith(
-                          fontSize: r.sp(12),
+                          fontSize: r.sp(11.5),
                           color: AppColors.textSecondary,
                         ),
                       ),

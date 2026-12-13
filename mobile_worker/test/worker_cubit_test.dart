@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mobile_worker/features/worker/data/models/chunk.dart';
 import 'package:mobile_worker/features/worker/data/models/coordinator_event.dart';
@@ -17,7 +19,8 @@ const ChunkTask task = ChunkTask(
   length: 3,
 );
 
-Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 20));
+Future<void> settle([int milliseconds = 20]) =>
+    Future<void>.delayed(Duration(milliseconds: milliseconds));
 
 void main() {
   late FakeWorkerRepository repository;
@@ -45,7 +48,89 @@ void main() {
     expect(repository.host, '127.0.0.1');
     expect(repository.port, 5001);
     expect(repository.workerId, state.workerId);
+    expect(repository.registerCalls, 1);
     expect(repository.requestChunkCalls, 1);
+  });
+
+  test(
+    'connection moves through connecting, registering and connected',
+    () async {
+      final List<WorkerStatus> statuses = <WorkerStatus>[];
+      final StreamSubscription<WorkerState> subscription = cubit.stream.listen(
+        (WorkerState state) => statuses.add(state.status),
+      );
+      addTearDown(subscription.cancel);
+
+      await cubit.connect(host: '127.0.0.1', port: 5001);
+      await settle();
+
+      expect(statuses, contains(WorkerStatus.connecting));
+      expect(statuses, contains(WorkerStatus.registering));
+      expect(statuses.last, WorkerStatus.connected);
+    },
+  );
+
+  test('empty host and invalid port are rejected before connecting', () async {
+    await cubit.connect(host: '  ', port: 5001);
+    expect(cubit.state.status, WorkerStatus.error);
+    expect(cubit.state.errorMessage, contains('IP address'));
+
+    await cubit.connect(host: '127.0.0.1', port: 70000);
+    expect(cubit.state.status, WorkerStatus.error);
+    expect(cubit.state.errorMessage, contains('between 1 and 65535'));
+    expect(repository.connectCalls, 0);
+  });
+
+  test(
+    'a hanging handshake times out and returns to a retryable error',
+    () async {
+      cubit = buildTestCubit(
+        repository: repository,
+        engine: engine,
+        connectionTimeout: const Duration(milliseconds: 80),
+      );
+      repository.connectGate = Completer<void>();
+
+      await cubit.connect(host: '127.0.0.1', port: 5001);
+
+      expect(cubit.state.status, WorkerStatus.error);
+      expect(cubit.state.isConnected, isFalse);
+      expect(cubit.state.errorMessage, contains('Timed out'));
+      expect(cubit.state.host, '127.0.0.1');
+      expect(cubit.state.port, 5001);
+      expect(repository.disconnectCalls, 1);
+    },
+  );
+
+  test(
+    'a registration timeout closes the connection and reports the stage',
+    () async {
+      cubit = buildTestCubit(
+        repository: repository,
+        engine: engine,
+        registrationTimeout: const Duration(milliseconds: 80),
+      );
+      repository.registerGate = Completer<void>();
+
+      await cubit.connect(host: '127.0.0.1', port: 5001);
+
+      expect(cubit.state.status, WorkerStatus.error);
+      expect(cubit.state.isConnected, isFalse);
+      expect(cubit.state.errorMessage, contains('acknowledge registration'));
+      expect(repository.registerCalls, 1);
+      expect(repository.disconnectCalls, 1);
+    },
+  );
+
+  test('registration failures become a connection error', () async {
+    repository.registerError = StateError('Coordinator rejected registration');
+
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+
+    expect(cubit.state.status, WorkerStatus.error);
+    expect(cubit.state.isConnected, isFalse);
+    expect(cubit.state.errorMessage, contains('Coordinator rejected'));
+    expect(repository.disconnectCalls, 1);
   });
 
   test('connection failures become an error state', () async {
@@ -56,6 +141,121 @@ void main() {
     expect(cubit.state.status, WorkerStatus.error);
     expect(cubit.state.isConnected, isFalse);
     expect(cubit.state.errorMessage, contains('connection refused'));
+  });
+
+  test(
+    'duplicate connect attempts are ignored while an attempt is running',
+    () async {
+      repository.connectGate = Completer<void>();
+
+      final Future<void> first = cubit.connect(host: '127.0.0.1', port: 5001);
+      await settle();
+      await cubit.connect(host: '127.0.0.1', port: 5001);
+
+      expect(repository.connectCalls, 1);
+
+      repository.connectGate!.complete();
+      await first;
+      await settle();
+      expect(cubit.state.status, WorkerStatus.connected);
+    },
+  );
+
+  test('an unexpected idle disconnect reconnects automatically', () async {
+    cubit = buildTestCubit(
+      repository: repository,
+      engine: engine,
+      reconnectDelays: const <Duration>[
+        Duration(milliseconds: 10),
+        Duration(milliseconds: 10),
+      ],
+    );
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+    await settle();
+
+    repository.emit(const ServerDisconnected('Coordinator went away'));
+    await settle(80);
+
+    expect(cubit.state.status, WorkerStatus.connected);
+    expect(repository.connectCalls, 2);
+    expect(repository.registerCalls, 2);
+  });
+
+  test('a disconnect while working is not restarted automatically', () async {
+    engine.autoComplete = false;
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+    await settle();
+
+    repository.emit(const ChunkAssigned(task));
+    await settle();
+    expect(cubit.state.status, WorkerStatus.working);
+
+    repository.emit(const ServerDisconnected('Network lost'));
+    await settle(80);
+
+    expect(cubit.state.status, WorkerStatus.error);
+    expect(cubit.state.isConnected, isFalse);
+    expect(cubit.state.errorMessage, contains('lease timeout'));
+    expect(engine.lastCancellation!.isCancelled, isTrue);
+    expect(repository.connectCalls, 1);
+  });
+
+  test('reconnect attempts stop after the configured limit', () async {
+    cubit = buildTestCubit(
+      repository: repository,
+      engine: engine,
+      reconnectDelays: const <Duration>[
+        Duration(milliseconds: 10),
+        Duration(milliseconds: 10),
+      ],
+    );
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+    await settle();
+    repository.connectError = Exception('refused');
+
+    repository.emit(const ServerDisconnected('Coordinator went away'));
+    await settle(120);
+
+    expect(cubit.state.status, WorkerStatus.error);
+    expect(cubit.state.errorMessage, contains('Could not reconnect after 2'));
+    expect(repository.connectCalls, 3);
+  });
+
+  test('manual disconnect cancels a pending reconnect', () async {
+    cubit = buildTestCubit(
+      repository: repository,
+      engine: engine,
+      reconnectDelays: const <Duration>[
+        Duration(milliseconds: 40),
+        Duration(milliseconds: 40),
+      ],
+    );
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+    await settle();
+
+    repository.emit(const ServerDisconnected('Coordinator went away'));
+    await settle(5);
+    expect(cubit.state.status, WorkerStatus.reconnecting);
+
+    await cubit.disconnect();
+    await settle(80);
+
+    expect(cubit.state.status, WorkerStatus.disconnected);
+    expect(repository.connectCalls, 1);
+  });
+
+  test('a disconnect after a completed search does not reconnect', () async {
+    await cubit.connect(host: '127.0.0.1', port: 5001);
+    await settle();
+
+    repository.emit(const SearchCompleted('NOT_FOUND'));
+    await settle();
+    repository.emit(const ServerDisconnected('Coordinator closed'));
+    await settle(40);
+
+    expect(cubit.state.status, WorkerStatus.completed);
+    expect(cubit.state.isConnected, isFalse);
+    expect(repository.connectCalls, 1);
   });
 
   test('a found chunk is reported exactly once', () async {

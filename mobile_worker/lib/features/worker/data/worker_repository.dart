@@ -13,19 +13,16 @@ class WorkerRepository {
   final WorkerSocketDataSource _socket;
   final StreamController<CoordinatorEvent> _events =
       StreamController<CoordinatorEvent>.broadcast();
+  final List<CoordinatorEvent> _pendingEvents = <CoordinatorEvent>[];
 
   StreamSubscription<String>? _subscription;
+  Completer<void>? _registration;
+  bool _registered = false;
   bool _disconnectNotified = false;
 
   Stream<CoordinatorEvent> get events => _events.stream;
 
-  Future<void> connect({
-    required String host,
-    required int port,
-    required String workerId,
-    required String hostname,
-    required int cores,
-  }) async {
+  Future<void> connect({required String host, required int port}) async {
     if (_socket.isConnected) {
       throw StateError('The worker is already connected');
     }
@@ -33,6 +30,8 @@ class WorkerRepository {
     await _subscription?.cancel();
     _subscription = null;
 
+    _registered = false;
+    _pendingEvents.clear();
     await _socket.connect(host: host, port: port);
 
     _disconnectNotified = false;
@@ -42,8 +41,27 @@ class WorkerRepository {
       onDone: _onDone,
       cancelOnError: false,
     );
+  }
 
-    _socket.sendLine(WorkerProtocol.buildRegister(workerId, hostname, cores));
+  Future<void> register({
+    required String workerId,
+    required String hostname,
+    required int cores,
+  }) async {
+    if (_registration != null) {
+      throw StateError('Registration is already in progress');
+    }
+
+    final Completer<void> completer = Completer<void>();
+    _registration = completer;
+    try {
+      _socket.sendLine(WorkerProtocol.buildRegister(workerId, hostname, cores));
+      await completer.future;
+    } finally {
+      if (identical(_registration, completer)) {
+        _registration = null;
+      }
+    }
   }
 
   void requestChunk() {
@@ -59,12 +77,19 @@ class WorkerRepository {
   }
 
   Future<void> disconnect() async {
-    if (!_socket.isConnected) {
-      return;
+    final Completer<void>? pending = _registration;
+    _registration = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(StateError('Disconnected before registration'));
     }
 
+    _registered = false;
+    _pendingEvents.clear();
+
     try {
-      _socket.sendLine(WorkerProtocol.buildDisconnect());
+      if (_socket.isConnected) {
+        _socket.sendLine(WorkerProtocol.buildDisconnect());
+      }
     } catch (_) {
       // The socket may already be gone; still clean up below.
     }
@@ -82,11 +107,39 @@ class WorkerRepository {
   }
 
   void _onLine(String line) {
+    CoordinatorEvent event;
     try {
-      _events.add(WorkerProtocol.parseServerMessage(line));
+      event = WorkerProtocol.parseServerMessage(line);
     } catch (error) {
-      _events.add(ProtocolFailure('Malformed coordinator message: $error'));
+      event = ProtocolFailure('Malformed coordinator message: $error');
     }
+
+    if (event is RegistrationAccepted) {
+      _acceptRegistration();
+      return;
+    }
+
+    if (!_registered) {
+      _pendingEvents.add(event);
+      return;
+    }
+
+    _events.add(event);
+  }
+
+  void _acceptRegistration() {
+    final Completer<void>? pending = _registration;
+    if (pending == null || pending.isCompleted) {
+      return;
+    }
+
+    _registered = true;
+    pending.complete();
+
+    for (final CoordinatorEvent event in _pendingEvents) {
+      _events.add(event);
+    }
+    _pendingEvents.clear();
   }
 
   void _onError(Object error, StackTrace stackTrace) {
@@ -98,10 +151,20 @@ class WorkerRepository {
   }
 
   void _notifyDisconnected(String reason) {
+    final Completer<void>? pending = _registration;
+    if (pending != null && !pending.isCompleted) {
+      _registration = null;
+      _registered = false;
+      _pendingEvents.clear();
+      pending.completeError(StateError(reason));
+      return;
+    }
+
     if (_disconnectNotified) {
       return;
     }
     _disconnectNotified = true;
+    _registered = false;
     _events.add(ServerDisconnected(reason));
   }
 }

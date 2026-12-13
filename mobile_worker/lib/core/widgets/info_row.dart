@@ -23,15 +23,15 @@ class InfoRow extends StatelessWidget {
     final AppResponsive r = AppResponsive.of(context);
 
     return Padding(
-      padding: EdgeInsets.symmetric(vertical: r.h(5)),
+      padding: EdgeInsets.symmetric(vertical: r.h(4)),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           SizedBox(
-            width: r.w(116),
+            width: r.w(112),
             child: Text(
               label,
-              style: AppStyles.body.copyWith(fontSize: r.sp(13)),
+              style: AppStyles.caption.copyWith(fontSize: r.sp(12)),
             ),
           ),
           SizedBox(width: r.w(10)),
@@ -40,7 +40,7 @@ class InfoRow extends StatelessWidget {
               value,
               textAlign: TextAlign.end,
               style: (valueStyle ?? AppStyles.bodyStrong).copyWith(
-                fontSize: r.sp(13.5),
+                fontSize: r.sp(12.5),
                 color: valueStyle?.color ?? AppColors.textPrimary,
                 fontFamily: monospace ? 'monospace' : null,
               ),

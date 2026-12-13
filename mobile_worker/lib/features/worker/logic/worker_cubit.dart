@@ -1,7 +1,9 @@
+// ignore_for_file: prefer_initializing_formals
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../../core/constants/app_constants.dart';
@@ -15,27 +17,51 @@ import 'worker_state.dart';
 /// Coordinates the mobile worker: connection lifecycle, chunk execution,
 /// heartbeats, results and cancellation.
 class WorkerCubit extends Cubit<WorkerState> {
-  WorkerCubit(this._repository, this._engine)
-    : super(const WorkerState.initial());
+  WorkerCubit(
+    this._repository,
+    this._engine, {
+    Duration connectionTimeout = AppConstants.connectionTimeout,
+    Duration registrationTimeout = AppConstants.registrationTimeout,
+    List<Duration> reconnectDelays = AppConstants.reconnectDelays,
+  }) : _connectionTimeout = connectionTimeout,
+       _registrationTimeout = registrationTimeout,
+       _reconnectDelays = List<Duration>.unmodifiable(reconnectDelays),
+       super(const WorkerState.initial());
 
   final WorkerRepository _repository;
   final HashCrackerEngine _engine;
+  final Duration _connectionTimeout;
+  final Duration _registrationTimeout;
+  final List<Duration> _reconnectDelays;
 
   StreamSubscription<CoordinatorEvent>? _eventSubscription;
   Timer? _heartbeatTimer;
   Timer? _requestTimer;
+  Timer? _reconnectTimer;
   ChunkCancellation? _cancellation;
   ChunkTask? _activeTask;
   Stopwatch? _chunkStopwatch;
   DateTime _lastProgressEmit = DateTime.fromMillisecondsSinceEpoch(0);
+  final List<CoordinatorEvent> _pendingEvents = <CoordinatorEvent>[];
+
   bool _searchFinished = false;
+  bool _attemptInProgress = false;
+  bool _manualDisconnect = false;
+  int _attemptId = 0;
+  int _reconnectAttempt = 0;
+  String? _workerId;
+  int _cores = 1;
 
   Future<void> connect({required String host, required int port}) async {
+    if (_attemptInProgress || state.isConnected) {
+      return;
+    }
+
     final String cleanHost = host.trim();
 
     if (cleanHost.isEmpty) {
       _emitConnectionError(
-        'Enter the coordinator IP address.',
+        'Enter the coordinator IP address or hostname.',
         cleanHost,
         port,
       );
@@ -49,73 +75,264 @@ class WorkerCubit extends Cubit<WorkerState> {
       );
       return;
     }
-    if (state.status == WorkerStatus.connecting || state.isConnected) {
-      return;
-    }
 
+    _manualDisconnect = false;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
+    _workerId = _newWorkerId();
+    _cores = Platform.numberOfProcessors.clamp(1, 8).toInt();
+
+    await _attempt(host: cleanHost, port: port, reconnect: false);
+  }
+
+  Future<void> _attempt({
+    required String host,
+    required int port,
+    required bool reconnect,
+  }) async {
+    final int attemptId = ++_attemptId;
+    _attemptInProgress = true;
     _searchFinished = false;
+    _pendingEvents.clear();
     _cancelActive();
     _stopTimers();
-
-    final String workerId = _newWorkerId();
-
-    emit(
-      WorkerState.initial().copyWith(
-        status: WorkerStatus.connecting,
-        host: cleanHost,
-        port: port,
-        activity: <ActivityEntry>[
-          ActivityEntry.now('Connecting to $cleanHost:$port...'),
-        ],
-      ),
-    );
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
 
     await _eventSubscription?.cancel();
-    _eventSubscription = _repository.events.listen(
-      _onCoordinatorEvent,
-      onError: (Object error, StackTrace stackTrace) {
-        _markDisconnected(_friendlyError(error));
-      },
-    );
-
-    try {
-      await _repository.connect(
-        host: cleanHost,
-        port: port,
-        workerId: workerId,
-        hostname: 'mobile-${Platform.operatingSystem}',
-        cores: Platform.numberOfProcessors.clamp(1, 8).toInt(),
-      );
-    } catch (error) {
-      await _eventSubscription?.cancel();
-      _eventSubscription = null;
-      _emitConnectionError(_friendlyError(error), cleanHost, port);
-      return;
-    }
+    _eventSubscription = null;
 
     if (isClosed) {
       return;
     }
+
+    final String workerId = _workerId ?? _newWorkerId();
+    _workerId = workerId;
+
+    _log(
+      '${reconnect ? 'Reconnecting' : 'Connecting'} to ws://$host:$port/ '
+      'as $workerId',
+    );
+
+    emit(
+      WorkerState.initial().copyWith(
+        status: reconnect ? WorkerStatus.reconnecting : WorkerStatus.connecting,
+        host: host,
+        port: port,
+        cores: _cores,
+        workerId: workerId,
+        activity: <ActivityEntry>[
+          ActivityEntry.now(
+            '${reconnect ? 'Reconnecting' : 'Connecting'} to '
+            'ws://$host:$port/...',
+          ),
+        ],
+      ),
+    );
+
+    _eventSubscription = _repository.events.listen(
+      _onCoordinatorEvent,
+      onError: (Object error, StackTrace stackTrace) {
+        _onCoordinatorEvent(
+          ServerDisconnected(
+            'Connection stream error: ${_friendlyError(error)}',
+          ),
+        );
+      },
+    );
+
+    try {
+      await _repository
+          .connect(host: host, port: port)
+          .timeout(_connectionTimeout);
+    } catch (error) {
+      if (attemptId != _attemptId || isClosed) {
+        return;
+      }
+      await _handleAttemptFailure(
+        error,
+        host: host,
+        port: port,
+        reconnect: reconnect,
+        stage: 'connection',
+      );
+      return;
+    }
+
+    if (attemptId != _attemptId || isClosed) {
+      return;
+    }
+
+    emit(
+      state.copyWith(
+        status: reconnect
+            ? WorkerStatus.reconnecting
+            : WorkerStatus.registering,
+        activity: _withActivity(
+          'WebSocket connected; registering as $workerId...',
+        ),
+      ),
+    );
+
+    try {
+      await _repository
+          .register(
+            workerId: workerId,
+            hostname: 'mobile-${Platform.operatingSystem}',
+            cores: _cores,
+          )
+          .timeout(_registrationTimeout);
+    } catch (error) {
+      if (attemptId != _attemptId || isClosed) {
+        return;
+      }
+      await _handleAttemptFailure(
+        error,
+        host: host,
+        port: port,
+        reconnect: reconnect,
+        stage: 'registration',
+      );
+      return;
+    }
+
+    if (attemptId != _attemptId || isClosed) {
+      return;
+    }
+
+    _attemptInProgress = false;
+    _reconnectAttempt = 0;
+    _log('Registered with coordinator as $workerId');
 
     emit(
       state.copyWith(
         status: WorkerStatus.connected,
         isConnected: true,
         workerId: workerId,
+        cores: _cores,
         connectedAt: DateTime.now(),
         errorMessage: null,
-        activity: <ActivityEntry>[
-          ActivityEntry.now('Registered with coordinator as $workerId'),
-          ...state.activity,
-        ].take(AppConstants.maxActivityEntries).toList(),
+        activity: _withActivity('Registered with coordinator as $workerId'),
       ),
     );
 
+    _flushPendingEvents();
     _requestChunkSoon();
   }
 
+  Future<void> _handleAttemptFailure(
+    Object error, {
+    required String host,
+    required int port,
+    required bool reconnect,
+    required String stage,
+  }) async {
+    _attemptInProgress = false;
+    _pendingEvents.clear();
+
+    await _eventSubscription?.cancel();
+    _eventSubscription = null;
+
+    try {
+      await _repository.disconnect();
+    } catch (_) {
+      // The connection is already unusable; the error below is the useful one.
+    }
+
+    if (isClosed || _manualDisconnect) {
+      return;
+    }
+
+    final String message = _describeFailure(error, host, port, stage);
+    _log('Connection attempt failed: $message');
+
+    if (reconnect) {
+      _scheduleReconnect(host, port, message);
+      return;
+    }
+
+    _emitConnectionError(message, host, port);
+  }
+
+  String _describeFailure(Object error, String host, int port, String stage) {
+    if (error is TimeoutException) {
+      if (stage == 'registration') {
+        return 'Connected to ws://$host:$port/ but the Coordinator did not '
+            'acknowledge registration within ${_registrationTimeout.inSeconds}s. '
+            'Check that this is the mobile WebSocket port and that the '
+            'Coordinator was rebuilt with REGISTER_OK support.';
+      }
+      return 'Timed out after ${_connectionTimeout.inSeconds}s connecting to '
+          'ws://$host:$port/. Check the IP, the WebSocket port, the Wi-Fi '
+          'network and the Coordinator firewall.';
+    }
+
+    final String friendly = _friendlyError(error);
+    if (stage == 'registration') {
+      return 'The WebSocket opened but registration failed: $friendly';
+    }
+    return friendly;
+  }
+
+  void _scheduleReconnect(String host, int port, String reason) {
+    if (isClosed || _manualDisconnect) {
+      return;
+    }
+    if (_reconnectAttempt >= _reconnectDelays.length) {
+      _emitConnectionError(
+        'Could not reconnect after ${_reconnectDelays.length} attempts. $reason',
+        host,
+        port,
+      );
+      return;
+    }
+
+    final Duration delay = _reconnectDelays[_reconnectAttempt];
+    _reconnectAttempt++;
+
+    _log(
+      'Scheduling reconnect attempt $_reconnectAttempt/'
+      '${_reconnectDelays.length} in ${delay.inSeconds}s',
+    );
+
+    emit(
+      state.copyWith(
+        status: WorkerStatus.reconnecting,
+        isConnected: false,
+        chunk: null,
+        hashRate: 0,
+        progress: 0,
+        errorMessage: null,
+        activity: _withActivity(
+          '$reason Reconnecting in ${delay.inSeconds}s '
+          '(attempt $_reconnectAttempt/${_reconnectDelays.length})...',
+        ),
+      ),
+    );
+
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (isClosed ||
+          _manualDisconnect ||
+          state.status != WorkerStatus.reconnecting) {
+        return;
+      }
+      unawaited(_attempt(host: host, port: port, reconnect: true));
+    });
+  }
+
   Future<void> disconnect() async {
+    _manualDisconnect = true;
+    _attemptId++;
+    _attemptInProgress = false;
+    _pendingEvents.clear();
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _reconnectAttempt = 0;
     _searchFinished = true;
+
     _cancelActive();
     _stopTimers();
 
@@ -124,7 +341,9 @@ class WorkerCubit extends Cubit<WorkerState> {
 
     String? disconnectError;
     try {
-      await _repository.disconnect();
+      await _repository.disconnect().timeout(
+        AppConstants.closeTimeout + const Duration(seconds: 1),
+      );
     } catch (error) {
       disconnectError = _friendlyError(error);
     }
@@ -133,11 +352,14 @@ class WorkerCubit extends Cubit<WorkerState> {
       return;
     }
 
+    _log('Disconnected from coordinator');
+
     emit(
       WorkerState.initial().copyWith(
         status: WorkerStatus.disconnected,
         host: state.host,
         port: state.port,
+        cores: state.cores,
         errorMessage: disconnectError,
         activity: <ActivityEntry>[
           ActivityEntry.now(
@@ -155,7 +377,14 @@ class WorkerCubit extends Cubit<WorkerState> {
       return;
     }
 
+    if (_attemptInProgress) {
+      _pendingEvents.add(event);
+      return;
+    }
+
     switch (event) {
+      case RegistrationAccepted():
+        break;
       case ChunkAssigned(:final ChunkTask task):
         _handleChunkAssigned(task);
       case NoMoreWork():
@@ -173,6 +402,24 @@ class WorkerCubit extends Cubit<WorkerState> {
             activity: _withActivity('Protocol error: $message'),
           ),
         );
+    }
+  }
+
+  void _flushPendingEvents() {
+    if (_pendingEvents.isEmpty) {
+      return;
+    }
+
+    final List<CoordinatorEvent> events = List<CoordinatorEvent>.of(
+      _pendingEvents,
+    );
+    _pendingEvents.clear();
+
+    for (final CoordinatorEvent event in events) {
+      if (isClosed) {
+        return;
+      }
+      _onCoordinatorEvent(event);
     }
   }
 
@@ -478,12 +725,21 @@ class WorkerCubit extends Cubit<WorkerState> {
   }
 
   void _markDisconnected(String reason) {
-    if (isClosed) {
+    if (isClosed || _manualDisconnect) {
       return;
     }
 
-    final bool alreadyDisconnected =
-        state.status == WorkerStatus.disconnected && !state.isConnected;
+    final WorkerStatus previous = state.status;
+    final bool wasWorking =
+        _activeTask != null || previous == WorkerStatus.working;
+    final bool searchFinished =
+        _searchFinished ||
+        previous == WorkerStatus.completed ||
+        previous == WorkerStatus.cancelled;
+    final String host = state.host;
+    final int port = state.port;
+    final String? activeRange = _activeTask?.rangeLabel;
+
     _searchFinished = true;
     _cancelActive();
     _stopTimers();
@@ -491,21 +747,54 @@ class WorkerCubit extends Cubit<WorkerState> {
     unawaited(_eventSubscription?.cancel());
     _eventSubscription = null;
 
-    if (alreadyDisconnected) {
+    if (previous == WorkerStatus.completed ||
+        previous == WorkerStatus.cancelled) {
+      emit(
+        state.copyWith(
+          isConnected: false,
+          errorMessage: null,
+          activity: _withActivity('Coordinator closed the connection: $reason'),
+        ),
+      );
       return;
     }
 
-    emit(
-      state.copyWith(
-        status: WorkerStatus.disconnected,
-        isConnected: false,
-        chunk: null,
-        hashRate: 0,
-        progress: 0,
-        errorMessage: reason,
-        activity: _withActivity('Disconnected: $reason'),
-      ),
-    );
+    if (wasWorking) {
+      final String message =
+          'Connection lost while processing chunk $activeRange: $reason '
+          'The coordinator will re-queue that chunk after its lease timeout. '
+          'Tap Connect to rejoin.';
+      emit(
+        state.copyWith(
+          status: WorkerStatus.error,
+          isConnected: false,
+          chunk: null,
+          hashRate: 0,
+          progress: 0,
+          errorMessage: message,
+          activity: _withActivity(message),
+        ),
+      );
+      return;
+    }
+
+    if (searchFinished || host.isEmpty || port <= 0) {
+      emit(
+        state.copyWith(
+          status: WorkerStatus.disconnected,
+          isConnected: false,
+          chunk: null,
+          hashRate: 0,
+          progress: 0,
+          errorMessage: reason,
+          activity: _withActivity('Disconnected: $reason'),
+        ),
+      );
+      return;
+    }
+
+    _reconnectAttempt = 0;
+    _scheduleReconnect(host, port, reason);
   }
 
   void _stopTimers() {
@@ -536,12 +825,17 @@ class WorkerCubit extends Cubit<WorkerState> {
       return;
     }
     emit(
-      WorkerState.initial().copyWith(
+      state.copyWith(
         status: WorkerStatus.error,
+        isConnected: false,
         host: host,
         port: port,
+        cores: _cores,
+        chunk: null,
+        hashRate: 0,
+        progress: 0,
         errorMessage: message,
-        activity: <ActivityEntry>[ActivityEntry.now(message)],
+        activity: _withActivity(message),
       ),
     );
   }
@@ -576,9 +870,19 @@ class WorkerCubit extends Cubit<WorkerState> {
     return 'mobile-${Platform.operatingSystem}-$suffix';
   }
 
+  void _log(String message) {
+    if (kDebugMode) {
+      debugPrint('[WorkerCubit] $message');
+    }
+  }
+
   @override
   Future<void> close() async {
+    _manualDisconnect = true;
+    _attemptId++;
     _searchFinished = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _cancelActive();
     _stopTimers();
     await _eventSubscription?.cancel();

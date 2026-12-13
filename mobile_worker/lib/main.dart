@@ -26,7 +26,7 @@ class MobileWorkerApp extends StatelessWidget {
       child: MaterialApp(
         title: AppConstants.appName,
         debugShowCheckedModeBanner: false,
-        theme: AppTheme.light,
+        theme: AppTheme.dark,
         home: const WorkerRootScreen(),
       ),
     );

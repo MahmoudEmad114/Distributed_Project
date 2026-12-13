@@ -14,6 +14,7 @@ abstract final class WorkerProtocol {
   static const String disconnect = 'DISCONNECT';
 
   static const String chunk = 'CHUNK';
+  static const String registerOk = 'REGISTER_OK';
   static const String noMoreWork = 'NO_MORE_WORK';
   static const String searchComplete = 'SEARCH_COMPLETE';
   static const String abort = 'ABORT';
@@ -72,6 +73,8 @@ abstract final class WorkerProtocol {
     final List<String> parts = line.split('|');
 
     switch (parts[0]) {
+      case registerOk:
+        return const RegistrationAccepted();
       case chunk:
         return _parseChunk(parts);
       case noMoreWork:

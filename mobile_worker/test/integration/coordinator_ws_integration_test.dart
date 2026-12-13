@@ -66,6 +66,8 @@ void main() {
       final StreamSubscription<CoordinatorEvent>
       subscription = repository.events.listen((CoordinatorEvent event) {
         switch (event) {
+          case RegistrationAccepted():
+            break;
           case ChunkAssigned(:final ChunkTask task):
             unawaited(handleChunk(task));
           case NoMoreWork():
@@ -94,9 +96,8 @@ void main() {
       });
 
       try {
-        await repository.connect(
-          host: host!,
-          port: port,
+        await repository.connect(host: host!, port: port);
+        await repository.register(
           workerId:
               'mobile-integration-${DateTime.now().millisecondsSinceEpoch}',
           hostname: 'mobile-integration-test',

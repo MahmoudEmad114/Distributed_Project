@@ -54,6 +54,13 @@ void main() {
   });
 
   group('Server message parsing', () {
+    test('parses REGISTER_OK', () {
+      expect(
+        WorkerProtocol.parseServerMessage('REGISTER_OK'),
+        isA<RegistrationAccepted>(),
+      );
+    });
+
     test('parses CHUNK job configuration', () {
       final CoordinatorEvent event = WorkerProtocol.parseServerMessage(
         'CHUNK|10|20|ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2|abc|3',

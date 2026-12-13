@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../responsive/app_responsive.dart';
+import '../theme/app_colors.dart';
 import '../theme/app_styles.dart';
 
 class AppPrimaryButton extends StatelessWidget {
@@ -23,30 +24,30 @@ class AppPrimaryButton extends StatelessWidget {
 
     return SizedBox(
       width: double.infinity,
-      height: r.h(52),
+      height: r.h(46),
       child: ElevatedButton(
         onPressed: isLoading ? null : onPressed,
         child: isLoading
             ? SizedBox(
-                width: r.w(20),
-                height: r.w(20),
+                width: r.w(18),
+                height: r.w(18),
                 child: const CircularProgressIndicator(
                   strokeWidth: 2,
-                  color: Colors.white,
+                  color: AppColors.background,
                 ),
               )
             : Row(
                 mainAxisSize: MainAxisSize.min,
                 children: <Widget>[
                   if (icon != null) ...<Widget>[
-                    Icon(icon, size: r.w(19)),
+                    Icon(icon, size: r.w(18)),
                     SizedBox(width: r.w(8)),
                   ],
                   Text(
                     label,
                     style: AppStyles.bodyStrong.copyWith(
-                      color: Colors.white,
-                      fontSize: r.sp(15),
+                      color: AppColors.background,
+                      fontSize: r.sp(14),
                     ),
                   ),
                 ],
