@@ -3,13 +3,6 @@ package hashcracker.coordinator;
 import java.util.*;
 import java.util.concurrent.*;
 
-/**
- * Requirement 2 (Fault Tolerance): every handed-out chunk becomes a "lease".
- * If a worker crashes, closes its lid, or loses Wi-Fi, its heartbeats stop
- * arriving; the lease watchdog (driven from Coordinator) notices the expired
- * lease and re-queues that exact [start, end) range for another device --
- * no work is silently lost.
- */
 public class ChunkManager {
 
     public static final class Chunk {
@@ -29,7 +22,7 @@ public class ChunkManager {
     }
 
     private final Deque<Chunk> pending = new ArrayDeque<>();
-    private final Map<String, Lease> leased = new ConcurrentHashMap<>(); // key "start:end"
+    private final Map<String, Lease> leased = new ConcurrentHashMap<>();
     private final long totalKeyspace;
     private final long chunkSize;
     private final long totalChunks;
@@ -42,10 +35,6 @@ public class ChunkManager {
         this.totalChunks = (long) Math.ceil((double) totalKeyspace / chunkSize);
     }
 
-    /** Dynamically hands out the next piece of work: a previously re-queued
-     *  chunk first (keeps fault-recovered ranges prioritized), otherwise a
-     *  fresh slice of the untouched keyspace. Returns null if nothing is
-     *  available *right now* (caller should check isExhausted()). */
     public synchronized Chunk nextChunk(String workerId) {
         Chunk c = pending.poll();
         if (c == null && nextChunkStart < totalKeyspace) {
@@ -58,7 +47,6 @@ public class ChunkManager {
         return c;
     }
 
-    /** Refreshes a lease only when the sender really owns that chunk. */
     public synchronized boolean heartbeat(long start, long end, String workerId) {
         Lease l = leased.get(key(start, end));
         if (l == null || !l.workerId.equals(workerId)) {
@@ -68,7 +56,6 @@ public class ChunkManager {
         return true;
     }
 
-    /** Completes a lease only when the sender really owns that chunk. */
     public synchronized boolean complete(long start, long end, String workerId) {
         String key = key(start, end);
         Lease l = leased.get(key);
@@ -80,8 +67,6 @@ public class ChunkManager {
         return true;
     }
 
-    /** Scans every outstanding lease and re-queues any whose heartbeat has
-     *  gone stale past timeoutMs -- the heart of crash/disconnect recovery. */
     public synchronized int requeueTimedOut(long timeoutMs) {
         long now = System.currentTimeMillis();
         int requeued = 0;

@@ -8,10 +8,6 @@ import java.io.PrintWriter;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 
-/**
- * Original TCP transport: one UTF-8 line per message, terminated by '\n'.
- * This is exactly the protocol the existing Java Worker already uses.
- */
 public final class TcpWorkerTransport implements WorkerTransport {
 
     private final Socket socket;

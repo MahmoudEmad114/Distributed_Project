@@ -10,21 +10,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
-/**
- * Minimal RFC 6455 server-side WebSocket connection.
- *
- * <p>Each WebSocket text frame carries exactly one line from
- * {@code hashcracker.common.Protocol}; the payload itself is unchanged. That
- * keeps the mobile worker protocol-compatible with the existing Java Worker
- * while only changing how bytes are framed on the wire.</p>
- *
- * <p>Only the pieces the project needs are implemented: the opening handshake
- * is handled by {@link WebSocketServer}, and this class handles text frames,
- * continuation frames, ping/pong and close. No external dependency is added.</p>
- */
 public final class WebSocketWorkerTransport implements WorkerTransport {
 
-    private static final int MAX_PAYLOAD_BYTES = 1 << 20; // 1 MiB
+    private static final int MAX_PAYLOAD_BYTES = 1 << 20;
     private static final Object CLOSED = new Object();
 
     private final Socket socket;
@@ -93,9 +81,6 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
         closeInternal();
     }
 
-    // ------------------------------------------------------------------
-    // Frame reader
-    // ------------------------------------------------------------------
 
     private void readLoop() {
         ByteArrayOutputStream fragments = null;
@@ -104,7 +89,7 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
             while (open) {
                 int b0 = input.read();
                 if (b0 < 0) {
-                    break; // peer closed the TCP connection
+                    break;
                 }
 
                 boolean fin = (b0 & 0x80) != 0;
@@ -141,7 +126,7 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
                 }
 
                 switch (opcode) {
-                    case 0x1: { // text
+                    case 0x1: {
                         if (fin) {
                             deliver(new String(payload, StandardCharsets.UTF_8));
                         } else {
@@ -150,7 +135,7 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
                         }
                         break;
                     }
-                    case 0x0: { // continuation
+                    case 0x0: {
                         if (fragments == null) {
                             fail("Unexpected WebSocket continuation frame");
                             return;
@@ -166,18 +151,18 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
                         }
                         break;
                     }
-                    case 0x8: { // close
+                    case 0x8: {
                         try {
                             writeFrame(0x8, payload.length >= 2 ? payload : closePayload(1000, ""));
                         } catch (IOException ignored) {
                         }
                         return;
                     }
-                    case 0x9: { // ping
+                    case 0x9: {
                         writeFrame(0xA, payload);
                         break;
                     }
-                    case 0xA: { // pong
+                    case 0xA: {
                         break;
                     }
                     default: {
@@ -187,7 +172,6 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
                 }
             }
         } catch (EOFException e) {
-            // Normal end of stream; not an error.
         } catch (IOException e) {
             if (open) {
                 failure = e;
@@ -233,9 +217,6 @@ public final class WebSocketWorkerTransport implements WorkerTransport {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Frame writer
-    // ------------------------------------------------------------------
 
     private synchronized void writeFrame(int opcode, byte[] payload) throws IOException {
         if (!open || socket.isClosed()) {

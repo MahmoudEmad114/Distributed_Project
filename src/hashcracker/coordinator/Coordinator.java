@@ -16,19 +16,12 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 
-/**
- * The Master Node. Owns the keyspace, hands out chunks dynamically, tracks
- * heartbeats/leases, re-queues work when a device drops, and broadcasts an
- * immediate ABORT to every worker the moment any device reports a match.
- * Also serves the Bonus-A live monitoring dashboard over plain HTTP so any
- * browser on the LAN can watch the cluster in real time.
- */
 public class Coordinator {
 
-    private static final long LEASE_TIMEOUT_MS = 6000;      // Requirement 2
-    private static final long DISCONNECT_MARK_MS = 12000;   // dashboard-only staleness mark
+    private static final long LEASE_TIMEOUT_MS = 6000;
+    private static final long DISCONNECT_MARK_MS = 12000;
     private static final long DEFAULT_CHUNK_SIZE = 500_000;
-    private static final int DEFAULT_WS_PORT = 5001;        // mobile worker endpoint
+    private static final int DEFAULT_WS_PORT = 5001;
 
     private final Map<String, WorkerHandle> workers = new ConcurrentHashMap<>();
     private ChunkManager chunkManager;
@@ -243,8 +236,6 @@ public class Coordinator {
         try {
             new WebSocketServer(wsPort, this::handleWorker).start();
         } catch (IOException e) {
-            // Keep the original TCP/dashboard service alive even if the mobile
-            // port is unavailable; the operator can choose another port.
             System.err.println("[!] Could not start the mobile WebSocket endpoint on port "
                     + wsPort + ": " + e.getMessage());
         }
@@ -269,12 +260,6 @@ public class Coordinator {
         }
     }
 
-    /**
-     * The single connection loop used by both transports. It owns registration,
-     * chunk requests, heartbeat accounting, result acceptance, disconnect and
-     * all fault-tolerance side effects, so TCP and WebSocket workers cannot
-     * drift apart.
-     */
     private static final class WorkerContext {
         String workerId;
     }
@@ -286,7 +271,7 @@ public class Coordinator {
             while ((line = transport.readMessage()) != null) {
                 try {
                     if (handleWorkerMessage(transport, context, line)) {
-                        return; // DISCONNECT
+                        return;
                     }
                 } catch (RuntimeException e) {
                     System.out.println("[!] Ignored malformed message from "
@@ -317,11 +302,6 @@ public class Coordinator {
         }
     }
 
-    /**
-     * Handles one protocol line.
-     *
-     * @return true when the connection should close (DISCONNECT)
-     */
     private boolean handleWorkerMessage(WorkerTransport transport, WorkerContext context, String line) {
         String workerId = context.workerId;
         String[] p = Protocol.parse(line);
@@ -461,7 +441,6 @@ public class Coordinator {
                     return false;
                 }
 
-                // Add only hashes not already counted through heartbeats.
                 long remainingHashes = hashesComputed - wh.lastHashCount;
 
                 if (remainingHashes > 0) {
@@ -517,7 +496,6 @@ public class Coordinator {
                     wh.lastSeen = System.currentTimeMillis();
 
                     if ("found".equals(wh.status)) {
-                        // Keep found status.
                     } else if (found.get()) {
                         wh.status = "aborted";
                     } else {
@@ -547,13 +525,11 @@ public class Coordinator {
     private void broadcastAbort(String password) {
         for (WorkerHandle wh : workers.values()) {
             try {
-                wh.send(Protocol.build(Protocol.ABORT, password)); // Requirement 3: direct socket push, not polling
+                wh.send(Protocol.build(Protocol.ABORT, password));
             } catch (Exception ignored) {}
         }
     }
 
-    /** Background thread implementing Requirement 2: notices stale leases
-     *  (crashed/disconnected workers) and re-queues their exact ranges. */
     private void startLeaseWatchdog() {
         Thread t = new Thread(() -> {
             while (true) {

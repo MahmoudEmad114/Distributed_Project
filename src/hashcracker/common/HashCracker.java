@@ -41,7 +41,6 @@ public class HashCracker {
 
         int availableThreads = Runtime.getRuntime().availableProcessors();
 
-        // Avoid creating more threads than the number of candidates.
         int threads = (int) Math.min(availableThreads, rangeSize);
 
         long per = rangeSize / threads
@@ -79,7 +78,6 @@ public class HashCracker {
                         MessageDigest md;
 
                         try {
-                            // Each thread owns its own MessageDigest.
                             md = MessageDigest.getInstance("SHA-256");
 
                         } catch (NoSuchAlgorithmException e) {
@@ -90,7 +88,6 @@ public class HashCracker {
 
                         for (long i = subStart; i < subEnd; i++) {
 
-                            // Check cancellation every 256 candidates.
                             if ((localCount & 0xFF) == 0
                                     && (cancelFlag.get() || localFound.get())) {
                                 break;
@@ -108,7 +105,6 @@ public class HashCracker {
 
                             localCount++;
 
-                            // Publish progress every 256 hashes.
                             if ((localCount & 0xFF) == 0) {
                                 hashCounter.addAndGet(256);
                             }
@@ -126,8 +122,6 @@ public class HashCracker {
 
                     } finally {
 
-                        // Flush the remaining hashes, even on cancellation
-                        // or an exception.
                         long remaining = localCount & 0xFF;
 
                         if (remaining > 0) {
@@ -141,10 +135,8 @@ public class HashCracker {
                 futures.add(future);
             }
 
-            // Wait until all worker threads finish.
             latch.await();
 
-            // Propagate exceptions from submitted tasks.
             for (Future<?> future : futures) {
                 try {
                     future.get();

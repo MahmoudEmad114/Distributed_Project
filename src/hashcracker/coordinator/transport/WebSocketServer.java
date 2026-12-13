@@ -16,15 +16,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 
-/**
- * Small dependency-free WebSocket server used only as an additional entry
- * point for mobile workers.
- *
- * <p>It performs the RFC 6455 opening handshake and then hands a
- * {@link WebSocketWorkerTransport} to the same {@code Coordinator} connection
- * handler that serves Java workers. There is deliberately no second task
- * manager and no duplicated chunk logic.</p>
- */
 public final class WebSocketServer {
 
     private static final String WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -37,7 +28,6 @@ public final class WebSocketServer {
         this.connectionHandler = connectionHandler;
     }
 
-    /** Binds the port and starts accepting connections in a daemon thread. */
     public void start() throws IOException {
         ServerSocket server = new ServerSocket(port);
 

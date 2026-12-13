@@ -9,14 +9,6 @@ import java.util.UUID;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 
-/**
- * A Compute Client. Connects to the coordinator's IP:port, registers, then
- * loops: request a chunk -> crack it across every local core -> report the
- * result -> request the next chunk. A dedicated reader thread listens on the
- * same socket continuously so an unsolicited ABORT pushed by the coordinator
- * (because some *other* device found the password) is noticed immediately,
- * satisfying Requirement 3 even while this worker is mid-chunk.
- */
 public class Worker {
 
     private final AtomicBoolean globalAbort = new AtomicBoolean(false);
@@ -58,8 +50,6 @@ public class Worker {
 
         send(Protocol.build(Protocol.REGISTER, workerId, safeHostname(), String.valueOf(cores)));
 
-        // Dynamic registration is naturally free here: the coordinator just
-        // needs this socket open; any number of workers can join mid-run.
         Thread reader = new Thread(() -> {
             try {
                 String line;
@@ -77,7 +67,6 @@ public class Worker {
         try {
             mainLoop();
         } finally {
-            // Notify coordinator before closing the connection.
             send(Protocol.build(Protocol.DISCONNECT));
 
             try {
@@ -105,7 +94,7 @@ public class Worker {
                         break;
                     }
                     case Protocol.NO_MORE_WORK:
-                        Thread.sleep(500); // transient: another chunk may free up shortly
+                        Thread.sleep(500);
                         break;
                     case Protocol.SEARCH_COMPLETE:
                         System.out.println("[*] Cluster-wide search complete: " + p[1]);
@@ -175,9 +164,6 @@ public class Worker {
                     String.valueOf(result.hashesComputed)
             ));
         }
-        // If globalAbort flipped mid-chunk because of someone else's ABORT, we
-        // deliberately send no RESULT: the search is already over cluster-wide,
-        // and any unreported remainder is moot.
     }
 
     private synchronized void send(String msg) {
